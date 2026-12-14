@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path"
@@ -116,49 +117,111 @@ func (d *Desktop) Mkdir(directory, name string) error {
 	return s.files.Mkdir(path.Join(directory, name))
 }
 
-func (d *Desktop) UploadDialog(ctx context.Context, directory string) (UploadResult, error) {
+func (d *Desktop) UploadDialog(ctx context.Context, directory, locale string) (UploadResult, error) {
 	s, err := d.fileSession()
 	if err != nil {
 		return UploadResult{}, err
 	}
+	title := "选择上传文件"
+	if locale == "en" {
+		title = "Choose files to upload"
+	}
 	files, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent: mygo.CallerWindow(ctx), Title: "选择上传文件", Multiple: true,
+		Parent: mygo.CallerWindow(ctx), Title: title, Multiple: true,
 	})
 	if err != nil || len(files) == 0 {
 		return UploadResult{}, err
 	}
-	return s.uploadFiles(ctx, files, directory, func(p Progress) { transferProgress.EmitPage(mygo.CallerPage(ctx), p) })
+	return uploadFiles(ctx, s, files, directory, locale)
 }
 
-func (d *Desktop) UploadDrop(ctx context.Context, files []string, directory string) (UploadResult, error) {
+func (d *Desktop) UploadDrop(ctx context.Context, files []string, directory, locale string) (UploadResult, error) {
 	s, err := d.fileSession()
 	if err != nil {
 		return UploadResult{}, err
 	}
-	return s.uploadFiles(ctx, files, directory, func(p Progress) { transferProgress.EmitPage(mygo.CallerPage(ctx), p) })
+	return uploadFiles(ctx, s, files, directory, locale)
 }
 
-func (d *Desktop) Download(ctx context.Context, remote string) (bool, error) {
+func uploadFiles(ctx context.Context, s *session, files []string, directory, locale string) (UploadResult, error) {
+	page := mygo.CallerPage(ctx)
+	resolve := func(name string) (uploadChoice, error) {
+		message := fmt.Sprintf("远程文件夹中已存在“%s”", name)
+		buttons := []string{"跳过", "保留两者", "替换"}
+		if locale == "en" {
+			message = fmt.Sprintf("“%s” already exists in the remote folder.", name)
+			buttons = []string{"Skip", "Keep Both", "Replace"}
+		}
+		answer, err := mygo.Dialog.Message(mygo.MessageOptions{
+			Parent: mygo.CallerWindow(ctx), Type: mygo.MessageQuestion, Message: message, Buttons: buttons,
+			DefaultButton: int(skipUpload), CancelButton: int(skipUpload), DestructiveButtons: []int{int(replaceFile)},
+		})
+		return uploadChoice(answer.Button), err
+	}
+	return s.uploadFiles(ctx, files, directory, resolve, func(p Progress) { transferProgress.EmitPage(page, p) })
+}
+
+func (d *Desktop) Download(ctx context.Context, remotes []string, locale string) (int, error) {
 	s, err := d.fileSession()
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	if _, err := remotePath(remote); err != nil || remote == "/" {
-		return false, errors.New("请选择要下载的文件")
+	if len(remotes) == 0 {
+		return 0, errors.New("请选择要下载的文件")
 	}
-	win := mygo.CallerWindow(ctx)
-	local, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
-		Parent: win, Title: "保存远程文件", DefaultPath: path.Base(remote), CreateDirectories: true,
-	})
-	if err != nil || local == "" {
-		return false, err
+	batch := len(remotes) > 1
+	for _, remote := range remotes {
+		if _, err := remotePath(remote); err != nil || remote == "/" {
+			return 0, errors.New("请选择要下载的文件")
+		}
+		if name := path.Base(remote); batch && (!filepath.IsLocal(name) || fileName(name) != nil) {
+			return 0, errors.New("文件名无效")
+		}
 	}
 	if !s.busy.CompareAndSwap(false, true) {
-		return false, errors.New("另一个传输正在进行")
+		return 0, errors.New("另一个传输正在进行")
 	}
 	defer s.busy.Store(false)
-	err = s.download(remote, local, func(p Progress) { transferProgress.EmitPage(mygo.CallerPage(ctx), p) })
-	return err == nil, err
+	win := mygo.CallerWindow(ctx)
+	var destination string
+	if batch {
+		title := "选择下载文件夹"
+		if locale == "en" {
+			title = "Choose a download folder"
+		}
+		folders, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: win, Title: title, Directory: true, CreateDirectories: true,
+		})
+		if err != nil || len(folders) == 0 {
+			return 0, err
+		}
+		destination = folders[0]
+	} else {
+		title := "保存远程文件"
+		if locale == "en" {
+			title = "Save remote file"
+		}
+		destination, err = mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent: win, Title: title, DefaultPath: path.Base(remotes[0]), CreateDirectories: true,
+		})
+	}
+	if err != nil || destination == "" {
+		return 0, err
+	}
+	page := mygo.CallerPage(ctx)
+	for i, remote := range remotes {
+		local := destination
+		if batch {
+			local = filepath.Join(destination, path.Base(remote))
+		}
+		if err := s.download(remote, local, batch, func(p Progress) { transferProgress.EmitPage(page, p) }); err != nil {
+			if batch {
+				return i, fmt.Errorf("已下载 %d 项，%s: %w", i, path.Base(remote), err)
+			}
+			return i, err
+		}
+	}
+	return len(remotes), nil
 }
 
 func (d *Desktop) fileSession() (*session, error) {

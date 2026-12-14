@@ -2,21 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bindFileDrop, fileActions, fileLocationPath, fileLocationNote } from './file-location.js';
 
-test('file actions follow each permission even when a regular file is selected', () => {
+test('file actions enforce permissions for both single and batch downloads', () => {
   for (const upload of [true, false]) {
     for (const download of [true, false]) {
       const location = { permissions: { upload, download } };
-      assert.deepEqual(fileActions(location, true, { regular: true }), { upload, download });
-      assert.deepEqual(fileActions(location, true, { dir: true }), { upload, download: false });
+      assert.deepEqual(fileActions(location, true, 1), { upload, download });
+      assert.deepEqual(fileActions(location, true, 3), { upload, download });
+      assert.deepEqual(fileActions(location, true, 0), { upload, download: false });
       assert.deepEqual(fileActions(location, true), { upload, download: false });
-      assert.deepEqual(fileActions(location, false, { regular: true }), { upload: false, download: false });
+      assert.deepEqual(fileActions(location, false, 2), { upload: false, download: false });
     }
   }
 });
 
 test('servers without permission metadata keep existing transfer controls', () => {
   for (const location of [undefined, { root: '/exchange' }]) {
-    assert.deepEqual(fileActions(location, true, { regular: true }), { upload: true, download: true });
+    assert.deepEqual(fileActions(location, true, 2), { upload: true, download: true });
   }
 });
 

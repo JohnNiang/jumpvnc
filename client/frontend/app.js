@@ -15,7 +15,7 @@ import { fileLocationPath, fileLocationNote, fileActions, bindFileDrop } from '.
 import { automaticClipboard, cursorPreference, displayPreference, writePreference } from './preferences.js';
 import { clipboardSync } from './clipboard.js';
 import { desktopDisconnectMessage } from './windows-recovery.js';
-import { initializeI18n, t } from './i18n.js';
+import { getLocale, initializeI18n, t } from './i18n.js';
 import { errorText as errorMessage } from './backend-messages.js';
 
 initializeI18n();
@@ -28,6 +28,7 @@ const form = $('connect-form');
 bindConnectionForm(form, showConnectionError);
 const filesPanel = $('files-panel');
 const list = $('file-list');
+const selectAllFiles = $('select-all-files');
 const diagnostics = $('session-diagnostics');
 const controls = $('control-center');
 const setSoundDesktop = soundControls($('sound-toggle'), $('sound-dialog'));
@@ -49,7 +50,6 @@ let editingSnapshot;
 let directory = '/';
 let fileLocation;
 let entries = [];
-let selection;
 let listRequest = 0;
 let connectionRevision = 0;
 let transferring = false;
@@ -289,9 +289,16 @@ function syncControls() {
   $('disconnect').hidden = !connected && !connecting;
   $('disconnect').disabled = disconnecting;
   $('refresh').disabled = !connected || !filesAvailable;
-  const actions = fileActions(fileLocation, connected && filesAvailable && !transferring, selection);
+  const count = list.querySelectorAll('input:checked').length;
+  const total = list.querySelectorAll('input').length;
+  const actions = fileActions(fileLocation, connected && filesAvailable && !transferring, count);
+  selectAllFiles.checked = count > 0 && count === total;
+  selectAllFiles.indeterminate = count > 0 && count < total;
+  selectAllFiles.disabled = total === 0;
+  selectAllFiles.hidden = fileLocation?.permissions?.download === false;
   $('upload').disabled = !actions.upload;
   $('download').disabled = !actions.download;
+  $('download').textContent = count > 1 ? t('viewer.files.downloadCount', { count }) : t('viewer.files.download');
   $('mkdir').disabled = !actions.upload;
   syncTabFiles();
   $('clipboard-toggle').disabled = !connected;
@@ -311,7 +318,6 @@ function listMessage(message) {
 function showFilesOffline() {
   directory = '/';
   entries = [];
-  selection = undefined;
   listRequest++;
   $('breadcrumbs').textContent = '/';
   fileLocation = undefined;
@@ -625,6 +631,12 @@ function renderBreadcrumbs() {
   crumbs.scrollLeft = crumbs.scrollWidth;
 }
 
+selectAllFiles.addEventListener('change', () => {
+  for (const box of list.querySelectorAll('input')) box.checked = selectAllFiles.checked;
+  syncControls();
+});
+list.addEventListener('change', syncControls);
+
 function renderFiles() {
   list.replaceChildren();
   if (!entries.length) {
@@ -632,37 +644,36 @@ function renderFiles() {
     return;
   }
   for (const entry of entries) {
-    const row = document.createElement('button');
-    row.type = 'button';
+    const selectable = entry.regular && fileLocation?.permissions?.download !== false;
+    const row = document.createElement(entry.dir ? 'button' : selectable ? 'label' : 'div');
     row.className = 'file-row';
     row.title = entry.name;
-    if (!entry.dir) row.setAttribute('aria-pressed', String(entry === selection));
     const main = document.createElement('span');
     main.className = 'file-main';
-    const icon = document.createElement('span');
-    icon.className = 'file-icon' + (entry.dir ? ' folder' : '');
-    icon.setAttribute('aria-hidden', 'true');
+    if (selectable) {
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = entry.name;
+      main.append(box);
+      row.addEventListener('dblclick', () => download([entry.name]));
+    } else {
+      const icon = document.createElement('span');
+      icon.className = 'file-icon' + (entry.dir ? ' folder' : '');
+      icon.setAttribute('aria-hidden', 'true');
+      main.append(icon);
+    }
     const name = document.createElement('span');
     name.className = 'file-name';
     name.textContent = entry.name;
-    main.append(icon, name);
+    main.append(name);
     const size = document.createElement('span');
     size.className = 'file-size';
     size.textContent = entry.dir ? '—' : formatSize(entry.size);
     row.append(main, size);
-    row.addEventListener('click', () => {
-      if (entry.dir) {
-        readDirectory(join(directory, entry.name));
-        return;
-      }
-      list.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
-      row.setAttribute('aria-pressed', 'true');
-      selection = entry;
-      syncControls();
-    });
-    row.addEventListener('dblclick', () => {
-      if (entry === selection) $('download').click();
-    });
+    if (entry.dir) {
+      row.type = 'button';
+      row.addEventListener('click', () => readDirectory(join(directory, entry.name)));
+    }
     list.append(row);
   }
 }
@@ -670,9 +681,8 @@ function renderFiles() {
 async function readDirectory(target) {
   if (!connected) return;
   const request = ++listRequest;
-  selection = undefined;
-  syncControls();
   listMessage(t('viewer.files.reading'));
+  syncControls();
   try {
     const next = await call('List', target);
     if (request !== listRequest) return;
@@ -681,6 +691,7 @@ async function readDirectory(target) {
     entries = next;
     renderBreadcrumbs();
     renderFiles();
+    syncControls();
   } catch (err) {
     if (request === listRequest) {
       listMessage(errorMessage(err));
@@ -719,19 +730,20 @@ async function transfer(operation, target, refreshAfter) {
   }
 }
 
-function download() {
-  if (!selection?.regular) return;
-  const selected = selection;
+function download(names) {
+  if (!names.length || fileLocation?.permissions?.download === false) return;
   const target = directory;
   transfer(async () => {
-    const complete = await call('Download', join(target, selected.name));
-    return complete ? t('viewer.files.downloaded', { name: selected.name }) : '';
+    const count = await call('Download', names.map(name => join(target, name)), getLocale());
+    if (!count) return '';
+    return count === 1 ? t('viewer.files.downloaded', { name: names[0] }) : t('viewer.files.downloadedCount', { count });
   }, target, false);
 }
 
 async function upload(method, ...args) {
-  const { count, canceled } = await call(method, ...args);
+  const { count, canceled, skipped } = await call(method, ...args, getLocale());
   if (canceled) return count ? t('viewer.files.uploadStopped', { count }) : t('viewer.files.uploadCanceled');
+  if (skipped) return t('viewer.files.uploadSummary', { uploaded: count, skipped });
   return count ? t('viewer.files.uploaded', { count }) : '';
 }
 
@@ -876,7 +888,9 @@ $('upload').addEventListener('click', () => {
   const target = directory;
   transfer(() => upload('UploadDialog', target), target, true);
 });
-$('download').addEventListener('click', download);
+$('download').addEventListener('click', () => {
+  download(Array.from(list.querySelectorAll('input:checked'), box => box.value));
+});
 $('mkdir').addEventListener('click', () => {
   $('folder-name').value = '';
   $('folder-dialog').returnValue = '';

@@ -1,10 +1,10 @@
 import { t } from './i18n.js';
 
-export function fileActions(location, ready, selection) {
+export function fileActions(location, ready, selectedCount = 0) {
   // Older servers only advertise the location and enforce access on each request.
   return {
     upload: ready && location?.permissions?.upload !== false,
-    download: ready && location?.permissions?.download !== false && !!selection?.regular,
+    download: ready && location?.permissions?.download !== false && selectedCount > 0,
   };
 }
 

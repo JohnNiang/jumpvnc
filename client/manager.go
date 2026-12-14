@@ -246,19 +246,19 @@ func (v *Viewer) Mkdir(ctx context.Context, dir, name string) error {
 	}
 	return state.desktop.Mkdir(dir, name)
 }
-func (v *Viewer) UploadDialog(ctx context.Context, dir string) (UploadResult, error) {
+func (v *Viewer) UploadDialog(ctx context.Context, dir, locale string) (UploadResult, error) {
 	state, err := v.caller(ctx)
 	if err != nil {
 		return UploadResult{}, err
 	}
-	return state.desktop.UploadDialog(ctx, dir)
+	return state.desktop.UploadDialog(ctx, dir, locale)
 }
-func (v *Viewer) UploadDrop(ctx context.Context, paths []string, dir string) (UploadResult, error) {
+func (v *Viewer) UploadDrop(ctx context.Context, paths []string, dir, locale string) (UploadResult, error) {
 	state, err := v.caller(ctx)
 	if err != nil {
 		return UploadResult{}, err
 	}
-	return state.desktop.UploadDrop(ctx, paths, dir)
+	return state.desktop.UploadDrop(ctx, paths, dir, locale)
 }
 
 func (v *Viewer) CancelUpload(ctx context.Context, id string) error {
@@ -274,12 +274,12 @@ func (v *Viewer) CancelUpload(ctx context.Context, id string) error {
 	return nil
 }
 
-func (v *Viewer) Download(ctx context.Context, path string) (bool, error) {
+func (v *Viewer) Download(ctx context.Context, paths []string, locale string) (int, error) {
 	state, err := v.caller(ctx)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	return state.desktop.Download(ctx, path)
+	return state.desktop.Download(ctx, paths, locale)
 }
 func (v *Viewer) detach(page *mygo.Page) {
 	v.mu.Lock()

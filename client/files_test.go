@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -59,7 +61,7 @@ func TestCancelUploadBatch(t *testing.T) {
 	}
 	for _, atEnd := range []bool{false, true} {
 		var id string
-		result, err := s.uploadFiles(t.Context(), paths, "/", func(p Progress) {
+		result, err := s.uploadFiles(t.Context(), paths, "/", nil, func(p Progress) {
 			if id == "" {
 				id = p.UploadID
 			}
@@ -78,7 +80,7 @@ func TestCancelUploadBatch(t *testing.T) {
 			t.Fatalf("expected only the completed file, got %v, %v", entries, err)
 		}
 		// A delayed cancel must not stop the next upload in the same tab.
-		result, err = s.uploadFiles(t.Context(), paths[1:2], "/", func(Progress) { s.cancelUpload(id) })
+		result, err = s.uploadFiles(t.Context(), paths[1:2], "/", nil, func(Progress) { s.cancelUpload(id) })
 		if err != nil || result.Canceled || result.Count != 1 {
 			t.Fatalf("retry: %+v, %v", result, err)
 		}
@@ -107,8 +109,98 @@ func TestUploadCancelReportsCleanupFailure(t *testing.T) {
 	if err := os.WriteFile(p, []byte("cancel"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	result, err := s.uploadFiles(t.Context(), []string{p}, "/", func(p Progress) { s.cancelUpload(p.UploadID) })
+	result, err := s.uploadFiles(t.Context(), []string{p}, "/", nil, func(p Progress) { s.cancelUpload(p.UploadID) })
 	if err == nil || result.Canceled || result.Count != 0 {
 		t.Fatalf("cleanup failure was not reported: %+v, %v", result, err)
+	}
+}
+
+func TestUploadConflict(t *testing.T) {
+	s := uploadTestSession(t, sftp.InMemHandler())
+	name := filepath.Join(t.TempDir(), "report.txt")
+	upload := func(content string, choice uploadChoice) error {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return s.upload(t.Context(), name, "/", func(filename string) (uploadChoice, error) {
+			if content == "original" || filename != "report.txt" {
+				t.Fatalf("unexpected conflict for %q", filename)
+			}
+			return choice, nil
+		}, func(Progress) {})
+	}
+	if err := upload("original", skipUpload); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload("skipped", skipUpload); !errors.Is(err, errUploadSkipped) {
+		t.Fatalf("skip: %v", err)
+	}
+	if err := upload("copy", keepBoth); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload("another", keepBoth); err != nil {
+		t.Fatal(err)
+	}
+	check := func(remote, want string) {
+		t.Helper()
+		file, err := s.files.Open(remote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		got, err := io.ReadAll(file)
+		if err != nil || string(got) != want {
+			t.Fatalf("%s: got %q, want %q, err %v", remote, got, want, err)
+		}
+	}
+	check("/report.txt", "original")
+	result, err := s.uploadFiles(t.Context(), []string{name}, "/", func(string) (uploadChoice, error) {
+		return replaceFile, nil
+	}, func(p Progress) {
+		if p.Done == p.Total {
+			s.cancelUpload(p.UploadID)
+		}
+	})
+	if err != nil || !result.Canceled || result.Count != 0 {
+		t.Fatalf("canceled replacement: %+v, %v", result, err)
+	}
+	check("/report.txt", "original")
+	if err := upload("new", replaceFile); err != nil {
+		t.Fatal(err)
+	}
+	check("/report.txt", "new")
+	check("/report (1).txt", "copy")
+	check("/report (2).txt", "another")
+	if files, err := s.files.ReadDir("/"); err != nil || len(files) != 3 {
+		t.Fatalf("unexpected files: %v, %v", files, err)
+	}
+}
+
+func TestBatchDownloadKeepsExistingFiles(t *testing.T) {
+	s := uploadTestSession(t, sftp.InMemHandler())
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("local"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".env", "report.txt"} {
+		f, err := s.files.Create("/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(f, "remote "+name); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.download("/"+name, filepath.Join(dir, name), true, func(Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{".env": "local", ".env (1)": "remote .env", "report.txt": "remote report.txt"} {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(data) != want {
+			t.Errorf("%s: got %q, want %q, err %v", name, data, want, err)
+		}
 	}
 }

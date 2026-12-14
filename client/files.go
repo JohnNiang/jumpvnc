@@ -109,6 +109,7 @@ func (s *session) list(directory string) ([]FileEntry, error) {
 }
 
 type UploadResult struct {
+	Skipped  int  `json:"skipped"`
 	Count    int  `json:"count"`
 	Canceled bool `json:"canceled"`
 }
@@ -124,7 +125,26 @@ func (s *session) cancelUpload(id string) {
 	}
 }
 
-func (s *session) uploadFiles(ctx context.Context, files []string, directory string, report func(Progress)) (UploadResult, error) {
+type uploadChoice int
+
+const (
+	skipUpload uploadChoice = iota
+	keepBoth
+	replaceFile
+)
+
+// Match KoKo's "report (1).txt" convention without treating ".env" as an extension.
+func numberedName(name string, index int) string {
+	ext := path.Ext(name)
+	if ext == name {
+		ext = ""
+	}
+	return fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), index, ext)
+}
+
+var errUploadSkipped = errors.New("upload skipped")
+
+func (s *session) uploadFiles(ctx context.Context, files []string, directory string, resolve func(string) (uploadChoice, error), report func(Progress)) (UploadResult, error) {
 	var result UploadResult
 	if _, err := remotePath(directory); err != nil {
 		return result, err
@@ -142,10 +162,14 @@ func (s *session) uploadFiles(ctx context.Context, files []string, directory str
 	defer s.uploading.Store(nil)
 
 	for _, file := range files {
-		err := s.upload(ctx, file, directory, func(p Progress) {
+		err := s.upload(ctx, file, directory, resolve, func(p Progress) {
 			p.UploadID = batch.id
 			report(p)
 		})
+		if errors.Is(err, errUploadSkipped) {
+			result.Skipped++
+			continue
+		}
 		if errors.Is(err, context.Canceled) {
 			result.Canceled = true
 			return result, nil
@@ -158,7 +182,7 @@ func (s *session) uploadFiles(ctx context.Context, files []string, directory str
 	return result, nil
 }
 
-func (s *session) upload(ctx context.Context, local, directory string, report func(Progress)) (err error) {
+func (s *session) upload(ctx context.Context, local, directory string, resolve func(string) (uploadChoice, error), report func(Progress)) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -189,10 +213,25 @@ func (s *session) upload(ctx context.Context, local, directory string, report fu
 		return errors.New("请选择普通文件，目录上传暂不支持")
 	}
 	target := path.Join(directory, name)
-	if _, err := s.files.Lstat(target); !os.IsNotExist(err) {
-		if err == nil {
+	var choice uploadChoice
+	if existing, err := s.files.Lstat(target); err == nil {
+		if !existing.Mode().IsRegular() {
+			return errors.New("远程目录已有同名文件夹或特殊文件")
+		}
+		if resolve == nil {
 			return errors.New("远程目录已有同名文件")
 		}
+		choice, err = resolve(name)
+		if err != nil {
+			return err
+		}
+		if choice != replaceFile && choice != keepBoth {
+			return errUploadSkipped
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	temp := path.Join(directory, uploadPrefix+rand.Text())
@@ -219,10 +258,44 @@ func (s *session) upload(ctx context.Context, local, directory string, report fu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.files.Rename(temp, target)
+	switch choice {
+	case replaceFile:
+		// Never remove the original if the server lacks posix-rename.
+		return s.files.PosixRename(temp, target)
+	case keepBoth:
+		return s.commitUploadCopy(ctx, temp, directory, name)
+	default:
+		return s.files.Rename(temp, target)
+	}
 }
 
-func (s *session) download(remote, local string, report func(Progress)) error {
+func (s *session) commitUploadCopy(ctx context.Context, temp, directory, name string) error {
+	for i := 1; i <= 10000; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		target := path.Join(directory, numberedName(name, i))
+		if _, err := s.files.Lstat(target); err == nil {
+			continue
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.files.Rename(temp, target); err != nil {
+			// SFTP v3 can report a generic failure when a concurrent upload won.
+			if _, statErr := s.files.Lstat(target); statErr == nil {
+				continue
+			}
+			return err
+		}
+		return nil
+	}
+	return os.ErrExist
+}
+
+func (s *session) download(remote, local string, batch bool, report func(Progress)) error {
 	input, err := s.files.Open(remote)
 	if err != nil {
 		return err
@@ -235,15 +308,35 @@ func (s *session) download(remote, local string, report func(Progress)) error {
 	if !info.Mode().IsRegular() {
 		return errors.New("请选择普通文件")
 	}
-	output, err := os.CreateTemp(filepath.Dir(local), ".jumpvnc-download-*")
+	var output *os.File
+	if batch {
+		// The folder picker doesn't confirm individual replacements. Reserve a
+		// new file exclusively, including on case-insensitive file systems.
+		name := filepath.Base(local)
+		for i := 0; i <= 10000; i++ {
+			if i > 0 {
+				local = filepath.Join(filepath.Dir(local), numberedName(name, i))
+			}
+			output, err = os.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if !os.IsExist(err) {
+				break
+			}
+		}
+	} else {
+		output, err = os.CreateTemp(filepath.Dir(local), ".jumpvnc-download-*")
+	}
 	if err != nil {
 		return err
 	}
-	defer os.Remove(output.Name())
 	err = copyFile(s.ctx, output, input, Progress{Name: path.Base(remote), Total: info.Size()}, report)
 	if err := errors.Join(err, output.Close()); err != nil {
+		os.Remove(output.Name())
 		return err
 	}
+	if batch {
+		return nil
+	}
+	defer os.Remove(output.Name())
 	return os.Rename(output.Name(), local)
 }
 
