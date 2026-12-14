@@ -156,6 +156,9 @@ boolean  TRUE                         # want_reply
 | --- | --- | --- |
 | `root` | string | 授权文件根目录在宿主机上的绝对路径，供 UI 显示 |
 | `home` | boolean | 该根目录是否为 Agent 运行账户的主目录 |
+| `permissions` | object，可选 | 当前会话的上传和下载权限，包含布尔字段 `upload` 和 `download` |
+
+JumpServer 的 NEC 可以仅返回 `{"permissions":{"upload":true,"download":false}}`，省略宿主机路径。Viewer 按 `upload` 控制上传、拖入文件和新建文件夹，按 `download` 控制下载和双击文件。缺少 `permissions` 时沿用旧版交互。服务端对每次文件操作独立校验权限。
 
 客户端不得用 `root` 拼出 SFTP 请求路径；无论显示路径为何，SFTP 根路径仍为 `/`。该扩展会向已认证且文件服务已开启的连接披露宿主机路径，实现方可不提供这一可选能力。
 

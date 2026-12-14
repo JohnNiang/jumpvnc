@@ -19,8 +19,14 @@ import (
 const uploadPrefix = ".jumpvnc-upload-"
 
 type FileLocation struct {
-	Root string `json:"root"`
-	Home bool   `json:"home"`
+	Root        string           `json:"root"`
+	Home        bool             `json:"home"`
+	Permissions *FilePermissions `json:"permissions,omitempty"`
+}
+
+type FilePermissions struct {
+	Upload   bool `json:"upload"`
+	Download bool `json:"download"`
 }
 
 func readFileLocation(client *ssh.Client) *FileLocation {
@@ -32,8 +38,19 @@ func readFileLocation(client *ssh.Client) *FileLocation {
 	if err != nil || !ok || len(data) > 16384 {
 		return nil
 	}
+	return parseFileLocation(data)
+}
+
+func parseFileLocation(data []byte) *FileLocation {
 	var location FileLocation
-	if json.Unmarshal(data, &location) != nil || location.Root == "" || len(location.Root) > 4096 || strings.ContainsAny(location.Root, "\x00\r\n") {
+	if json.Unmarshal(data, &location) != nil {
+		return nil
+	}
+	// A JumpServer session can publish permissions without exposing the asset path.
+	if location.Root == "" || len(location.Root) > 4096 || strings.ContainsAny(location.Root, "\x00\r\n") {
+		if location.Permissions != nil {
+			return &FileLocation{Permissions: location.Permissions}
+		}
 		return nil
 	}
 	return &location

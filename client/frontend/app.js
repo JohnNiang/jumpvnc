@@ -11,7 +11,7 @@ import { nativeRFB } from './native-rfb.js';
 import { audioRFB } from './system-audio.js';
 import { soundControls } from './sound-controls.js';
 import { videoRFB } from './video-rfb.js';
-import { fileLocationPath, fileLocationNote } from './file-location.js';
+import { fileLocationPath, fileLocationNote, fileActions } from './file-location.js';
 import { automaticClipboard, cursorPreference, displayPreference, writePreference } from './preferences.js';
 import { clipboardSync } from './clipboard.js';
 import { desktopDisconnectMessage } from './windows-recovery.js';
@@ -289,9 +289,10 @@ function syncControls() {
   $('disconnect').hidden = !connected && !connecting;
   $('disconnect').disabled = disconnecting;
   $('refresh').disabled = !connected || !filesAvailable;
-  $('upload').disabled = !connected || !filesAvailable || transferring;
-  $('download').disabled = !connected || !filesAvailable || transferring || !selection?.regular;
-  $('mkdir').disabled = !connected || !filesAvailable || transferring;
+  const actions = fileActions(fileLocation, connected && filesAvailable && !transferring, selection);
+  $('upload').disabled = !actions.upload;
+  $('download').disabled = !actions.download;
+  $('mkdir').disabled = !actions.upload;
   syncTabFiles();
   $('clipboard-toggle').disabled = !connected;
   $('send-secure-attention').disabled = !connected;
@@ -594,7 +595,9 @@ function join(directory, name) {
 }
 
 function updateFileLocation() {
-  $('file-location').hidden = !filesAvailable;
+  const showUpload = filesAvailable && fileLocation?.permissions?.upload !== false;
+  $('file-location').hidden = !showUpload;
+  filesPanel.querySelector('.drop-target').hidden = !showUpload;
   $('file-location-path').textContent = fileLocationPath(fileLocation, directory) || t('viewer.files.serverPath');
   $('file-location-note').textContent = fileLocationNote(fileLocation);
 }
@@ -657,7 +660,7 @@ function renderFiles() {
       syncControls();
     });
     row.addEventListener('dblclick', () => {
-      if (entry.regular && !transferring) download();
+      if (entry === selection) $('download').click();
     });
     list.append(row);
   }
@@ -732,7 +735,7 @@ window.mygo.on('transfer-progress', ({ name, done, total }) => {
 
 window.mygo.on('mygo:file-drop', ({ paths, x, y }) => {
   filesPanel.classList.remove('dropping');
-  if (!connected || !filesAvailable || transferring || !document.elementFromPoint(x, y)?.closest('#files-panel') ||
+  if ($('upload').disabled || !document.elementFromPoint(x, y)?.closest('#files-panel') ||
       !paths.length || $('drop-dialog').open) return;
   pendingDrop = { paths, target: directory };
   $('drop-destination').textContent = t('viewer.files.dropDestination', {
@@ -750,7 +753,7 @@ window.mygo.on('mygo:file-drop', ({ paths, x, y }) => {
 $('drop-dialog').addEventListener('close', () => {
   const drop = pendingDrop;
   pendingDrop = undefined;
-  if (!drop || $('drop-dialog').returnValue !== 'upload') return;
+  if (!drop || $('upload').disabled || $('drop-dialog').returnValue !== 'upload') return;
   transfer(async () => {
     const count = await call('UploadDrop', drop.paths, drop.target);
     return t('viewer.files.uploaded', { count });
@@ -758,7 +761,7 @@ $('drop-dialog').addEventListener('close', () => {
 });
 
 filesPanel.addEventListener('dragover', (event) => {
-  if (!connected || !filesAvailable || transferring || !event.dataTransfer.types.includes('Files')) return;
+  if ($('upload').disabled || !event.dataTransfer.types.includes('Files')) return;
   filesPanel.classList.add('dropping');
   clearTimeout(dragTimer);
   dragTimer = setTimeout(() => filesPanel.classList.remove('dropping'), 160);
@@ -866,7 +869,7 @@ $('mkdir').addEventListener('click', () => {
   $('folder-name').focus();
 });
 $('folder-dialog').addEventListener('close', async () => {
-  if ($('folder-dialog').returnValue !== 'create' || !connected) return;
+  if ($('folder-dialog').returnValue !== 'create' || $('mkdir').disabled) return;
   const target = directory;
   try {
     await call('Mkdir', target, $('folder-name').value);
