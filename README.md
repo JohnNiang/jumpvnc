@@ -86,7 +86,7 @@ The server only needs TCP `5922` reachable from the Viewer by default. The inter
 #### Windows: run the installer
 
 1. Run `jumpvnc-server-windows-amd64-setup.exe` and approve the elevation prompt. The installer prepares the Visual C++ runtime, initializes the configuration, registers the `JumpVNC` system service, and adds the firewall rule.
-2. Open **JumpVNC Server → 设置 → JumpServer 接入**. Copy the generated connection password.
+2. Open **JumpVNC Server → 设置 → JumpServer 接入** and copy the generated connection password. If **设置** is missing, right-click the tray icon, choose **以管理员身份管理** (Manage as administrator) and approve the Windows prompt.
 3. On the JumpServer asset, enable **SVNC** (default port 5922). Add a **Password** account with username `vncuser`, paste the full password and grant this account to the intended users.
 4. For a standalone Viewer, choose **SVNC**, enter the same address, port and connection password, and verify the SSH host fingerprint on first connection.
 
@@ -121,7 +121,7 @@ Server packages are built on Debian 13 for amd64 and arm64. Other distributions 
 5. After the desktop opens, click **File transfer** in the title bar to browse remote directories. Drag files from your computer into the panel to upload, or select a file and download it. File management requires SFTP to be enabled on the server.
 6. Use **Settings** to switch between **Sharp** and **Video** modes. While the window is active, the text clipboard syncs in both directions automatically.
 
-On a Windows physical desktop, right-click the JumpVNC tray icon and choose **远程连接** (Remote connections) to see source addresses and connection durations and to disconnect selected or all desktop sessions. The management window opens on **当前连接** (Current connections). Select **设置** (Settings) for service controls, credentials and file transfer.
+On the Windows console, right-click the JumpVNC tray icon and choose **远程连接** (Remote connections) to see source addresses and connection durations and to disconnect selected or all desktop sessions. For an installed service, only the elevated management window shows **设置** (Settings).
 
 See the [Viewer guide](client/README.md) for more operations. For existing VNC viewers, see [SSH tunnel compatibility](docs/protocol.md#71-ssh-本地转发).
 

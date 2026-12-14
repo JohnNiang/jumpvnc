@@ -61,11 +61,14 @@ func (p *managementWindow) updatePasswordSave() {
 }
 
 func (t *windowsTray) closePanel() {
-	t.panel.hidePassword()
-	setControlText(t.panel.passwordInput, "")
+	if t.canConfigure() {
+		t.panel.hidePassword()
+		setControlText(t.panel.passwordInput, "")
+	}
 	showWindow.Call(t.panel.window, swHide)
 	if t.panel.remote.visible {
-		t.showConnections(false)
+		killTimer.Call(t.panel.window, remoteTimer)
+		t.panel.remote.visible = false
 	}
 }
 

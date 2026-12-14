@@ -48,18 +48,32 @@ func TestInstalledServiceTrayUI(t *testing.T) {
 	defer destroyWindow.Call(tray.panel.window)
 	tray.updatePanel()
 	tray.refreshPanelSettings(false)
+	tray.showConnections(true)
+	if tray.panel.remote.list == 0 || tray.panel.remote.disconnect == 0 || tray.panel.status == 0 {
+		t.Fatal("missing remote connections or service status")
+	}
 	enabled := func(control uintptr) bool {
 		value, _, _ := user32.NewProc("IsWindowEnabled").Call(control)
 		return value != 0
 	}
 	if !tray.canConfigure() {
-		if enabled(tray.panel.rootInput) || enabled(tray.panel.rootBrowse) || enabled(tray.panel.stop) || enabled(tray.panel.configEdit) || enabled(tray.panel.passwordShow) || enabled(tray.panel.passwordInput) {
-			t.Fatal("unelevated tray exposed privileged controls")
-		}
-		if !enabled(tray.panel.admin) {
-			t.Fatal("administrator management action is unavailable")
+		for _, id := range []uintptr{
+			idRemoteBack, idSectionAccess, idSectionService, idSectionFiles, idSectionAdvanced,
+			idSectionSSH, idSectionPassword, idRootInput, idPasswordInput, menuConfig,
+		} {
+			if installedControl(tray.panel.window, id) != 0 {
+				t.Fatalf("unelevated tray created settings control %d", id)
+			}
+			sendMessage.Call(tray.panel.window, wmCommand, id, 0)
+			if !tray.panel.remote.visible || tray.panel.layout.current != menuConnections {
+				t.Fatalf("command %d opened settings without elevation", id)
+			}
 		}
 	} else {
+		sendMessage.Call(tray.panel.window, wmCommand, idRemoteBack, 0)
+		if tray.panel.layout.current != idSectionAccess {
+			t.Fatal("administrator cannot open settings")
+		}
 		if !enabled(tray.panel.passwordInput) {
 			t.Fatal("administrator cannot configure the service password")
 		}

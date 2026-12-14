@@ -77,8 +77,7 @@ var (
 )
 
 type managementWindow struct {
-	window, status, start, stop, restart, lastError                 uintptr
-	admin, configEdit, version                                      uintptr
+	window, status, start, stop, restart, lastError, version        uintptr
 	sshListenInput, sshUserInput, sshSave, fingerprint              uintptr
 	accessInfo, accessUser, accessPassword, accessGrant, accessHint uintptr
 	connectionCopy, sshHint, sftpMode                               uintptr
@@ -146,10 +145,6 @@ func (t *windowsTray) createPanel() error {
 		t.panel.window = 0
 		return err
 	}
-	for _, label := range []string{"关闭", "读写", "只读", "只写"} {
-		text := windows.StringToUTF16Ptr(label)
-		sendMessage.Call(t.panel.sftpMode, cbAddString, 0, uintptr(unsafe.Pointer(text)))
-	}
 	return nil
 }
 
@@ -158,11 +153,13 @@ func (t *windowsTray) updatePanel() {
 		return
 	}
 	setControlText(t.panel.status, "服务 · "+t.status())
-	setControlEnabled(t.panel.start, t.canConfigure() && t.service.canStart())
-	setControlEnabled(t.panel.stop, t.canConfigure() && t.service.canStop())
-	setControlEnabled(t.panel.restart, t.canConfigure() && t.service.canStop())
-	setControlEnabled(t.panel.lastError, t.service.currentError() != nil || (t.registration != nil && t.canConfigure()))
-	setControlEnabled(t.panel.configEdit, t.canConfigure())
+	if !t.canConfigure() {
+		return
+	}
+	setControlEnabled(t.panel.start, t.service.canStart())
+	setControlEnabled(t.panel.stop, t.service.canStop())
+	setControlEnabled(t.panel.restart, t.service.canStop())
+	setControlEnabled(t.panel.lastError, t.service.currentError() != nil || t.registration != nil)
 	canApply := t.canApplyPanelSettings()
 	setControlEnabled(t.panel.sshSave, canApply && t.panel.rootEnabled)
 	if canApply {
@@ -171,9 +168,6 @@ func (t *windowsTray) updatePanel() {
 	} else {
 		setControlEnabled(t.panel.rootSave, false)
 		setControlEnabled(t.panel.passwordSave, false)
-	}
-	if t.registration == nil || t.canConfigure() {
-		showWindow.Call(t.panel.admin, swHide)
 	}
 	if t.registration != nil && t.service.currentError() == nil {
 		setControlText(t.panel.lastError, "查看日志")
@@ -223,6 +217,13 @@ func (t *windowsTray) panelProc(hwnd uintptr, message uint32, wParam, lParam uin
 			return 0
 		}
 		command, notification := uintptr(uint16(wParam)), uint16(wParam>>16)
+		if !t.canConfigure() {
+			switch command {
+			case menuConnections, idRemoteList, idRemoteDisconnect, idRemoteAll, idCancel:
+			default:
+				return 0
+			}
+		}
 		if command == idRootInput && notification == enChange {
 			t.panel.updateRootSave()
 			return 0
@@ -271,7 +272,7 @@ func (t *windowsTray) panelProc(hwnd uintptr, message uint32, wParam, lParam uin
 			t.togglePanelPassword()
 		case idPasswordSave:
 			t.savePanelPassword()
-		case menuStart, menuStop, menuRestart, menuConfig, menuError, menuAdmin:
+		case menuStart, menuStop, menuRestart, menuConfig, menuError:
 			if lParam != 0 {
 				t.handleCommand(command, hwnd)
 			}

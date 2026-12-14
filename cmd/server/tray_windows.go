@@ -434,19 +434,20 @@ func (t *windowsTray) showMenu(x, y int32) {
 	add(0, "状态："+t.status(), false)
 	appendMenu.Call(menu, mfSeparator, 0, 0)
 	add(menuConnections, "远程连接", true)
-	add(menuOpen, "打开管理窗口", true)
-	appendMenu.Call(menu, mfSeparator, 0, 0)
-	add(menuStart, "启动服务", t.canConfigure() && t.service.canStart())
-	add(menuStop, "停止服务", t.canConfigure() && t.service.canStop())
-	add(menuRestart, "重启服务", t.canConfigure() && t.service.canStop())
-	add(menuConfig, "编辑配置", t.canConfigure())
-	if t.registration != nil && !t.canConfigure() {
+	if t.canConfigure() {
+		add(menuOpen, "打开管理窗口", true)
+		appendMenu.Call(menu, mfSeparator, 0, 0)
+		add(menuStart, "启动服务", t.service.canStart())
+		add(menuStop, "停止服务", t.service.canStop())
+		add(menuRestart, "重启服务", t.service.canStop())
+		add(menuConfig, "编辑配置", true)
+	} else {
 		add(menuAdmin, "以管理员身份管理", true)
 	}
 	if t.service.currentError() != nil {
 		add(menuError, "查看错误", true)
-	} else if t.registration != nil {
-		add(menuError, "查看服务日志", t.canConfigure())
+	} else if t.registration != nil && t.canConfigure() {
+		add(menuError, "查看服务日志", true)
 	}
 	appendMenu.Call(menu, mfSeparator, 0, 0)
 	quitLabel := "退出 JumpVNC"
@@ -484,11 +485,7 @@ func (t *windowsTray) handleCommand(command, owner uintptr) {
 			t.quit()
 		}
 		return
-	case menuConnections:
-		t.openPanel()
-		t.showConnections(true)
-		return
-	case menuOpen:
+	case menuConnections, menuOpen:
 		t.openPanel()
 		return
 	case menuStart:

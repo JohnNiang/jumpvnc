@@ -78,8 +78,11 @@ func (t *windowsTray) createPanelControls() error {
 		return control
 	}
 	heading("JumpVNC", 0, 20, 13, 135)
-	button("当前连接", menuConnections, 174, 12, 84)
-	button("设置", idRemoteBack, 266, 12, 64)
+	configurable := t.canConfigure()
+	if configurable {
+		button("当前连接", menuConnections, 174, 12, 84)
+		button("设置", idRemoteBack, 266, 12, 64)
+	}
 	p.status = add("STATIC", "", idPanelStatus, ssNoPrefix|2, 0, 510, 20, 230, 23) // SS_RIGHT
 
 	page = menuConnections
@@ -92,6 +95,9 @@ func (t *windowsTray) createPanelControls() error {
 	p.remote.info = label("", idRemoteSelected, 390, 190, 330, 146)
 	p.remote.disconnect = button("断开连接", idRemoteDisconnect, 268, 382, 106)
 	p.remote.all = button("断开全部", idRemoteAll, 614, 382, 106)
+	if !configurable {
+		return firstErr
+	}
 
 	page = settingsSidebar
 	label("设置", 0, 20, 80, 176, 24)
@@ -124,8 +130,7 @@ func (t *windowsTray) createPanelControls() error {
 	p.stop = button("停止服务", menuStop, 384, 218, 104)
 	p.restart = button("重启服务", menuRestart, 500, 218, 104)
 	p.lastError = button("查看日志", menuError, 268, 267, 104)
-	p.configEdit = button("高级配置", menuConfig, 384, 267, 104)
-	p.admin = button("以管理员身份管理", menuAdmin, 540, 372, 180)
+	button("高级配置", menuConfig, 384, 267, 104)
 
 	page = idSectionSSH
 	heading("SSH 连接", 0, 268, 77, 460)
@@ -153,6 +158,10 @@ func (t *windowsTray) createPanelControls() error {
 	heading("文件传输", 0, 268, 77, 460)
 	label("访问模式", 0, 268, 137, 180, 22)
 	p.sftpMode = add("COMBOBOX", "", idSFTPMode, wsTabStop|cbsDropDownList|wsVScroll, 0, 268, 165, 195, 176)
+	for _, label := range []string{"关闭", "读写", "只读", "只写"} {
+		text := windows.StringToUTF16Ptr(label)
+		sendMessage.Call(p.sftpMode, cbAddString, 0, uintptr(unsafe.Pointer(text)))
+	}
 	p.rootLabel = label("根目录", 0, 268, 220, 180, 22)
 	p.rootInput = edit(idRootInput, esAutoHScroll, 268, 248, 345, 30)
 	p.rootBrowse = button("浏览…", idRootBrowse, 625, 247, 95)
@@ -184,9 +193,6 @@ func (t *windowsTray) setPanelPage(next uintptr) {
 	for page, handles := range l.pages {
 		for _, h := range handles {
 			show := page == next || (page == settingsSidebar && next != menuConnections)
-			if h == p.admin {
-				show = (next == idSectionService || next == idSectionAccess) && t.registration != nil && !t.canConfigure()
-			}
 			cmd := uintptr(swHide)
 			if show {
 				cmd = 5

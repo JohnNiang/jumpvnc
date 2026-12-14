@@ -28,16 +28,13 @@ var (
 )
 
 func (t *windowsTray) refreshPanelSettings(keepDraft bool) {
+	if !t.canConfigure() {
+		return
+	}
 	p := &t.panel
 	current := controlText(p.rootInput)
 	keepDraft = keepDraft && p.rootEnabled && current != p.savedRoot
-	var cfg config.Config
-	var err error
-	if t.canConfigure() {
-		cfg, err = config.ReadSettings(t.configPath)
-	} else {
-		err = errors.New("需要管理员权限")
-	}
+	cfg, err := config.ReadSettings(t.configPath)
 	if err != nil {
 		t.setPanelPasswordFile("")
 		p.rootEnabled = false
@@ -46,9 +43,6 @@ func (t *windowsTray) refreshPanelSettings(keepDraft bool) {
 		setControlText(p.sshUserInput, "")
 		setControlText(p.rootLabel, "根目录")
 		hint := "请打开 YAML 配置检查文件内容。"
-		if !t.canConfigure() {
-			hint = "以管理员身份管理后，可查看和修改配置。"
-		}
 		setControlText(p.rootHint, hint)
 		setControlText(p.passwordHint, hint)
 		setControlText(p.accessInfo, hint)
