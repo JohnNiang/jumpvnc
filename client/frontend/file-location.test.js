@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fileActions, fileLocationPath, fileLocationNote } from './file-location.js';
+import { bindFileDrop, fileActions, fileLocationPath, fileLocationNote } from './file-location.js';
 
 test('file actions follow each permission even when a regular file is selected', () => {
   for (const upload of [true, false]) {
@@ -33,4 +33,39 @@ test('custom and older servers do not claim their directory is HOME', () => {
   assert.match(fileLocationNote({ root: '/home/svnc', home: true }), /HOME/);
   assert.doesNotMatch(fileLocationNote({ root: '/exchange', home: false }), /HOME/);
   assert.doesNotMatch(fileLocationNote(undefined), /HOME/);
+});
+
+test('a file dropped near the panel bottom uses the DOM target, not window coordinates', () => {
+  const view = new EventTarget();
+  let nativeDrop;
+  view.mygo = { on(name, fn) { assert.equal(name, 'mygo:file-drop'); nativeDrop = fn; } };
+  const panel = Object.assign(new EventTarget(), {
+    ownerDocument: { defaultView: view },
+    classList: { remove() {} },
+    contains: element => element === panel,
+  });
+  let directory = '/工作';
+  const confirmations = [];
+  bindFileDrop(panel, () => directory, (...args) => confirmations.push(args));
+  const drop = (inside = true) => {
+    const event = new Event('drop', { cancelable: true });
+    Object.defineProperty(event, 'target', { value: inside ? panel : view });
+    event.dataTransfer = { files: [{}] };
+    view.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  // In a 748px web view the native tab bar shifts y=730 past the viewport.
+  const bridge = () => nativeDrop({ x: 950, y: 762, paths: ['/tmp/验收.txt'] });
+  assert.equal(drop(), true);
+  bridge();
+  bridge();
+  assert.equal(drop(false), false);
+  bridge();
+  drop();
+  directory = '/other';
+  bridge();
+  directory = undefined;
+  assert.equal(drop(), false);
+  bridge();
+  assert.deepEqual(confirmations, [[['/tmp/验收.txt'], '/工作']]);
 });

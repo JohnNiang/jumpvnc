@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -107,7 +108,60 @@ func (s *session) list(directory string) ([]FileEntry, error) {
 	return result, nil
 }
 
-func (s *session) upload(local, directory string, report func(Progress)) error {
+type UploadResult struct {
+	Count    int  `json:"count"`
+	Canceled bool `json:"canceled"`
+}
+
+type uploadBatch struct {
+	id     string
+	cancel context.CancelFunc
+}
+
+func (s *session) cancelUpload(id string) {
+	if batch := s.uploading.Load(); batch != nil && batch.id == id {
+		batch.cancel()
+	}
+}
+
+func (s *session) uploadFiles(ctx context.Context, files []string, directory string, report func(Progress)) (UploadResult, error) {
+	var result UploadResult
+	if _, err := remotePath(directory); err != nil {
+		return result, err
+	}
+	if !s.busy.CompareAndSwap(false, true) {
+		return result, errors.New("另一个传输正在进行")
+	}
+	defer s.busy.Store(false)
+
+	// Keep the request alive until the temporary file has been closed and removed.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	batch := &uploadBatch{id: rand.Text(), cancel: cancel}
+	s.uploading.Store(batch)
+	defer s.uploading.Store(nil)
+
+	for _, file := range files {
+		err := s.upload(ctx, file, directory, func(p Progress) {
+			p.UploadID = batch.id
+			report(p)
+		})
+		if errors.Is(err, context.Canceled) {
+			result.Canceled = true
+			return result, nil
+		}
+		if err != nil {
+			return result, fmt.Errorf("已上传 %d 项，%s: %w", result.Count, filepath.Base(file), err)
+		}
+		result.Count++
+	}
+	return result, nil
+}
+
+func (s *session) upload(ctx context.Context, local, directory string, report func(Progress)) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	name := filepath.Base(local)
 	if err := fileName(name); err != nil {
 		return err
@@ -146,21 +200,26 @@ func (s *session) upload(local, directory string, report func(Progress)) error {
 	if err != nil {
 		return err
 	}
-	committed := false
 	defer func() {
-		if !committed {
-			s.files.Remove(temp)
+		if err == nil {
+			return
+		}
+		cleanupErr := s.files.Remove(temp)
+		if cleanupErr != nil && !os.IsNotExist(cleanupErr) && errors.Is(err, context.Canceled) {
+			err = fmt.Errorf("清理未完成的上传文件失败: %w", cleanupErr)
 		}
 	}()
-	err = copyFile(output, input, Progress{Name: name, Total: info.Size()}, report)
-	if err := errors.Join(err, output.Close()); err != nil {
+	err = copyFile(ctx, output, input, Progress{Name: name, Total: info.Size()}, report)
+	if closeErr := output.Close(); closeErr != nil {
+		return errors.Join(err, closeErr)
+	}
+	if err != nil {
 		return err
 	}
-	if err := s.files.Rename(temp, target); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	committed = true
-	return nil
+	return s.files.Rename(temp, target)
 }
 
 func (s *session) download(remote, local string, report func(Progress)) error {
@@ -181,7 +240,7 @@ func (s *session) download(remote, local string, report func(Progress)) error {
 		return err
 	}
 	defer os.Remove(output.Name())
-	err = copyFile(output, input, Progress{Name: path.Base(remote), Total: info.Size()}, report)
+	err = copyFile(s.ctx, output, input, Progress{Name: path.Base(remote), Total: info.Size()}, report)
 	if err := errors.Join(err, output.Close()); err != nil {
 		return err
 	}
@@ -189,12 +248,14 @@ func (s *session) download(remote, local string, report func(Progress)) error {
 }
 
 type Progress struct {
-	Name  string `json:"name"`
-	Done  int64  `json:"done"`
-	Total int64  `json:"total"`
+	UploadID string `json:"uploadID,omitempty"`
+	Name     string `json:"name"`
+	Done     int64  `json:"done"`
+	Total    int64  `json:"total"`
 }
 
 type progressWriter struct {
+	ctx context.Context
 	io.Writer
 	Progress
 	report func(Progress)
@@ -202,6 +263,9 @@ type progressWriter struct {
 }
 
 func (w *progressWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
 	n, err := w.Writer.Write(p)
 	w.Done += int64(n)
 	if time.Since(w.last) >= 100*time.Millisecond {
@@ -211,9 +275,9 @@ func (w *progressWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func copyFile(dst io.Writer, src io.Reader, progress Progress, report func(Progress)) error {
+func copyFile(ctx context.Context, dst io.Writer, src io.Reader, progress Progress, report func(Progress)) error {
 	report(progress)
-	w := &progressWriter{Writer: dst, Progress: progress, report: report, last: time.Now()}
+	w := &progressWriter{ctx: ctx, Writer: dst, Progress: progress, report: report, last: time.Now()}
 	_, err := io.Copy(w, src)
 	if err == nil && w.Done != progress.Total {
 		err = fmt.Errorf("传输期间文件大小改变了（已传输 %d / %d 字节）", w.Done, progress.Total)

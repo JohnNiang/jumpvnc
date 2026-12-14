@@ -36,6 +36,7 @@ type session struct {
 	cancel       context.CancelFunc
 	closing      sync.Once
 	busy         atomic.Bool
+	uploading    atomic.Pointer[uploadBatch]
 }
 
 func openSession(p Profile) (*session, string, error) {

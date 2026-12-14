@@ -118,6 +118,7 @@ const patterns = [
   [/^无效的 \.svnc 配置: ([\s\S]+)$/, 'Invalid .svnc configuration: $1'],
   [/^第 (\d+) 个连接: ([\s\S]+)$/, 'Connection $1: $2'],
   [/^传输期间文件大小改变了（已传输 (\d+) \/ (\d+) 字节）$/, 'File size changed during transfer ($1 / $2 bytes transferred).'],
+  [/^清理未完成的上传文件失败: ([\s\S]+)$/, 'Failed to remove the incomplete upload: $1'],
   [/^已上传 1 项，([\s\S]+?): ([\s\S]+)$/, 'Uploaded 1 item, $1: $2'],
   [/^已上传 (\d+) 项，([\s\S]+?): ([\s\S]+)$/, 'Uploaded $1 items, $2: $3'],
   [/^无效的跳板机: ([\s\S]+)$/, 'Invalid jump host: $1'],
