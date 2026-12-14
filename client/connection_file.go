@@ -117,7 +117,7 @@ func decodeConnectionFile(data []byte) ([]Server, error) {
 	return servers, nil
 }
 
-func readConnectionFile(filename string) ([]Server, error) {
+func readConnectionFile(filename string, open func(*jumpServerLaunch) error) ([]Server, error) {
 	if !strings.EqualFold(filepath.Ext(filename), ".svnc") {
 		return nil, errors.New("请选择 .svnc 连接文件")
 	}
@@ -137,6 +137,18 @@ func readConnectionFile(filename string) ([]Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Downloaded grants are never converted to portable profiles or written to the library.
+	var header struct{ Format string }
+	if json.Unmarshal(data, &header) == nil && header.Format == "jumpserver-svnc" {
+		if open == nil {
+			return nil, errors.New("无法打开 JumpServer 连接文件")
+		}
+		launch, err := readJumpServerFile(data)
+		if err != nil {
+			return nil, err
+		}
+		return nil, open(launch)
+	}
 	return decodeConnectionFile(data)
 }
 
@@ -148,12 +160,15 @@ type ImportResult struct {
 	Errors  []string `json:"errors"`
 }
 
-func (s *libraryStore) importConnectionFiles(paths []string) (ImportResult, error) {
+func (s *libraryStore) importConnectionFiles(paths []string, open func(*jumpServerLaunch) error) (ImportResult, error) {
 	result := ImportResult{Files: len(paths), Errors: []string{}}
 	for _, filename := range paths {
-		servers, err := readConnectionFile(filename)
+		servers, err := readConnectionFile(filename, open)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", filepath.Base(filename), err))
+			continue
+		}
+		if len(servers) == 0 {
 			continue
 		}
 		added, skipped := 0, 0

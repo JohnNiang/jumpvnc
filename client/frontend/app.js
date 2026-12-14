@@ -39,6 +39,9 @@ let connecting = false;
 let disconnecting = false;
 let savedProfile;
 let fromJumpServer = false;
+// A downloaded file supplies its own endpoint and host key. Keep clipboard sharing explicit.
+let fromJumpServerFile = false;
+const canSyncClipboard = () => !fromJumpServerFile && automaticClipboard();
 let rejectedVNCRevision;
 let profileReady = false;
 let savingConnection = false;
@@ -75,7 +78,7 @@ function stopClipboard() {
 function startClipboard(rfb, id) {
   stopClipboard();
   const sync = clipboard = clipboardSync({
-    automatic: automaticClipboard,
+    automatic: canSyncClipboard,
     read: () => call('ReadClipboard', id),
     prepare: (text, copyToLocal) => call('PrepareClipboardText', id, text, copyToLocal),
     send: text => rfb.clipboardPasteFrom(text),
@@ -95,7 +98,7 @@ function startClipboard(rfb, id) {
 }
 
 function syncClipboardMode() {
-  const enabled = automaticClipboard();
+  const enabled = canSyncClipboard();
   const description = $('clipboard-description');
   description.dataset.i18n = enabled ? 'viewer.clipboard.description' : 'viewer.clipboard.manualDescription';
   description.textContent = t(description.dataset.i18n);
@@ -323,6 +326,7 @@ function connectOptions() {
 
 function applySavedServer(server) {
   fromJumpServer = !!server.fromJumpServer;
+  fromJumpServerFile = !!server.fromJumpServerFile;
   loadQuality(server.id);
   savedProfile = server.profile;
   serverName = server.name;

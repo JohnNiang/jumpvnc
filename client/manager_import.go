@@ -37,12 +37,24 @@ func (m *Manager) activateWindow() {
 	m.window.Focus()
 }
 
+func (m *Manager) openJumpServerFile(launch *jumpServerLaunch) error {
+	var err error
+	mygo.RunOnMain(func() {
+		if m.window == nil || m.window.IsDestroyed() {
+			err = errors.New("桌面窗口已关闭")
+			return
+		}
+		err = m.openViewerTab(launch.server, launch)
+	})
+	return err
+}
+
 func (m *Manager) ImportPending() (ImportResult, error) {
 	m.importsMu.Lock()
 	paths := m.pendingImports
 	m.pendingImports = nil
 	m.importsMu.Unlock()
-	return m.store.importConnectionFiles(paths)
+	return m.store.importConnectionFiles(paths, m.openJumpServerFile)
 }
 
 func (m *Manager) ImportDialog(ctx context.Context, title, filterName string) (ImportResult, error) {
@@ -53,7 +65,7 @@ func (m *Manager) ImportDialog(ctx context.Context, title, filterName string) (I
 	if err != nil {
 		return ImportResult{}, err
 	}
-	return m.store.importConnectionFiles(paths)
+	return m.store.importConnectionFiles(paths, m.openJumpServerFile)
 }
 
 func (m *Manager) ExportServer(ctx context.Context, id, title, filterName string) (bool, error) {

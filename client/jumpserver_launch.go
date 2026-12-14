@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -20,15 +23,47 @@ type jumpServerLaunch struct {
 
 var launchID = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
+type jumpServerGrant struct {
+	ID, Value, Host, Name string
+	Port                  int
+	HostKey               string `json:"host_key"`
+}
+
 func readJumpServerLaunch(r io.Reader) (*jumpServerLaunch, error) {
-	var data struct {
-		ID, Value, Host, Name string
-		Port                  int
-		HostKey               string `json:"host_key"`
-	}
+	var data jumpServerGrant
 	raw, err := io.ReadAll(io.LimitReader(r, 16385))
-	if err != nil || len(raw) > 16384 || json.Unmarshal(raw, &data) != nil ||
-		!launchID.MatchString(data.ID) || data.Value == "" || len(data.Value) > 1024 ||
+	if err != nil || len(raw) > 16384 || json.Unmarshal(raw, &data) != nil {
+		return nil, errors.New("无效的 JumpServer 连接票据")
+	}
+	return data.launch()
+}
+
+func readJumpServerFile(raw []byte) (*jumpServerLaunch, error) {
+	var file struct {
+		jumpServerGrant
+		Format    string
+		Version   int
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if len(raw) > 16384 || !utf8.Valid(raw) || !json.Valid(raw) || decoder.Decode(&file) != nil ||
+		file.Format != "jumpserver-svnc" || file.Version != 1 || file.ExpiresAt.IsZero() {
+		return nil, errors.New("无效的 JumpServer 连接文件")
+	}
+	if !time.Now().Before(file.ExpiresAt) {
+		return nil, errors.New("连接文件已过期，请从 JumpServer 重新下载")
+	}
+	launch, err := file.launch()
+	if err != nil {
+		return nil, err
+	}
+	launch.server.FromJumpServerFile = true
+	return launch, nil
+}
+
+func (data jumpServerGrant) launch() (*jumpServerLaunch, error) {
+	if !launchID.MatchString(data.ID) || data.Value == "" || len(data.Value) > 1024 ||
 		!validHost(data.Host) || data.Port < 1 || data.Port > 65535 ||
 		data.Name == "" || strings.IndexFunc(data.Name, unicode.IsControl) >= 0 {
 		return nil, errors.New("无效的 JumpServer 连接票据")

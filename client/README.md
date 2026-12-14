@@ -62,7 +62,9 @@ Windows 产物位于 `build/windows-amd64/`，包括 `jumpvnc.exe` 和 NSIS 安�
 
 ## .svnc 连接文件
 
-连接配置文件统一使用 `.svnc` 扩展名，格式为 UTF-8 JSON，见 [文件格式规范](../docs/connection-file.md) 和 [示例文件](../configs/example.svnc)。双击文件可启动或激活客户端并导入连接列表，导入后由用户点击连接。也可点击管理页工具栏的“导入 JumpVNC 连接”按钮；单个连接通过卡片的“更多操作 → 导出 JumpVNC 连接”分享。
+从 JumpServer 下载的 `.svnc` 文件包含临时连接票据，请勿转发。双击后，JumpVNC 会通过 NEC 打开临时桌面，连接不会存入本地列表。票据默认只能使用一次，过期后需重新下载。
+
+JumpVNC 导出的普通连接配置也使用 `.svnc` 扩展名，格式为 UTF-8 JSON，见 [文件格式规范](../docs/connection-file.md) 和 [示例文件](../configs/example.svnc)。双击后只导入配置，导入后由用户点击连接。也可点击管理页工具栏的“导入 JumpVNC 连接”按钮，单个连接通过卡片的“更多操作 → 导出 JumpVNC 连接”分享。
 
 重复配置会跳过，同名但设置不同会新增，导入的连接归入“未分类”。文件不包含密码、私钥、本机路径、钥匙串引用或主机信任状态，导入不会覆盖已有连接的凭据。macOS 需使用重新构建的应用包以包含文件关联；系统默认打开程序未更新时，可通过“打开方式”选择 JumpVNC。
 

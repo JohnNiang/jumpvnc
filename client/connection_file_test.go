@@ -36,7 +36,7 @@ func TestConnectionFileRoundTripExcludesLocalCredentials(t *testing.T) {
 }
 
 func TestConnectionFileValidationAndDefaults(t *testing.T) {
-	if servers, err := readConnectionFile("../configs/example.svnc"); err != nil || len(servers) != 1 {
+	if servers, err := readConnectionFile("../configs/example.svnc", nil); err != nil || len(servers) != 1 {
 		t.Fatalf("documented example: %+v, %v", servers, err)
 	}
 	for _, transport := range []string{"subsystem", "vnc", "forward"} {
@@ -91,7 +91,7 @@ func TestConnectionFileImportIsAtomicAndDoesNotOverwrite(t *testing.T) {
 	if err := writeConnectionFile(filename, data); err != nil {
 		t.Fatal(err)
 	}
-	result, err := store.importConnectionFiles([]string{filename, filename})
+	result, err := store.importConnectionFiles([]string{filename, filename}, nil)
 	if err != nil || result.Added != 0 || result.Skipped != 2 || len(result.Errors) != 0 || len(result.Library.Servers) != 1 {
 		t.Fatalf("duplicate import: %+v, %v", result, err)
 	}
@@ -120,7 +120,7 @@ func TestConnectionFileImportIsAtomicAndDoesNotOverwrite(t *testing.T) {
 	file.Connections = append(file.Connections, PortableConnection{Name: "invalid"})
 	data, _ = json.Marshal(file)
 	os.WriteFile(filename, data, 0600)
-	result, err = store.importConnectionFiles([]string{filename})
+	result, err = store.importConnectionFiles([]string{filename}, nil)
 	after, _ := os.ReadFile(store.filename)
 	if err != nil || len(result.Errors) != 1 || result.Added != 0 || !bytes.Equal(before, after) {
 		t.Fatal("an invalid connection partially modified the library")
