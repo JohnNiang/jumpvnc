@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { audioRFB, qemuAudioEncoding, SystemAudioPlayer } from './system-audio.js';
+import { soundControls } from './sound-controls.js';
 
 function fixture() {
   class Base extends EventTarget { _normalMsg() { return 'video'; } _fail(reason) { throw Error(reason); } }
@@ -27,6 +28,31 @@ test('only negotiates PCM after the authenticated server acknowledges QEMU Audio
   rfb.requestAudio(true);
   rfb.requestAudio(false);
   assert.deepEqual(sent, [255,1,0,2,3,2,0,0,172,68,255,1,0,0,255,1,0,1]);
+});
+
+test('the sound tool requires audio support from both the current desktop and the viewer', t => {
+  const original = globalThis.AudioContext;
+  t.after(() => {
+    if (original === undefined) delete globalThis.AudioContext;
+    else globalThis.AudioContext = original;
+  });
+  const button = new EventTarget();
+  const dialog = new EventTarget();
+  dialog.querySelector = () => Object.assign(new EventTarget(), { style: { setProperty() {} } });
+  const setDesktop = soundControls(button, dialog);
+  const { rfb } = fixture();
+  globalThis.AudioContext = class {};
+  setDesktop(rfb);
+  assert.equal(button.hidden, true);
+  rfb._handleRect();
+  assert.equal(button.hidden, false);
+  setDesktop(undefined);
+  assert.equal(button.hidden, true);
+  setDesktop(fixture().rfb);
+  assert.equal(button.hidden, true);
+  delete globalThis.AudioContext;
+  setDesktop(rfb);
+  assert.equal(button.hidden, true);
 });
 
 test('fragmented audio preserves the next framebuffer message and rejects oversized or unaligned packets', () => {

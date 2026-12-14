@@ -173,7 +173,7 @@ dialog h2 { font-size: 15px; font-weight: 600; margin-bottom: 16px; }
   border: 1px solid #d9dfe5; border-radius: 8px; box-shadow: 0 6px 20px #00000026;
 }
 #sound-dialog::backdrop { background: transparent; }
-.sound-row { display: flex; min-height: 32px; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
+.sound-row { display: flex; min-height: 32px; align-items: center; justify-content: space-between; gap: 12px; color: inherit; font-size: 13px; }
 .sound-row input[type="range"] { appearance: none; width: 65%; height: 24px; margin: 0; padding: 0; background: transparent; cursor: pointer; }
 .sound-row input[type="range"]::-webkit-slider-runnable-track {
   height: 4px; border-radius: 2px;
@@ -183,7 +183,6 @@ dialog h2 { font-size: 15px; font-weight: 600; margin-bottom: 16px; }
   appearance: none; width: 16px; height: 16px; margin-top: -6px; border: 1px solid #a7afb8;
   border-radius: 50%; background: white; box-shadow: 0 1px 2px #0002;
 }
-.sound-row input[type="range"]:disabled { opacity: .45; cursor: default; }
 #sound-dialog p { margin: 8px 0 0; color: #58616d; font-size: 12px; }
 #session-diagnostics {
   --popover-width: min(300px, calc(100vw - 16px));

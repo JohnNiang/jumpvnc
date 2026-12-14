@@ -9,14 +9,11 @@ export function soundControls(button, dialog) {
   let requested = false, pendingStops = 0;
 
   function refresh(message = '') {
-    const supported = !!desktop?.audioSupported && !!window.AudioContext;
-    button.disabled = !desktop;
-    toggle.disabled = !supported;
+    button.hidden = !desktop?.audioSupported || typeof AudioContext !== 'function';
     toggle.checked = !!player;
-    volume.disabled = !supported;
     volume.style.setProperty('--volume', volume.value + '%');
-    note.textContent = message || (supported ? '' : t('viewer.sound.unsupported'));
-    note.hidden = !note.textContent;
+    note.textContent = message;
+    note.hidden = !message;
   }
   function stop() {
     player?.close();
@@ -68,14 +65,8 @@ export function soundControls(button, dialog) {
     dialog.showModal();
     button.setAttribute('aria-expanded', 'true');
   });
-  dialog.addEventListener('click', event => {
-    if (event.target !== dialog) return;
-    const r = dialog.getBoundingClientRect();
-    if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close();
-  });
   dialog.addEventListener('close', () => {
     button.setAttribute('aria-expanded', 'false');
-    desktop?.focus();
   });
   function onStatus(event) {
     if (event.detail) { pendingStops = 0; return; }

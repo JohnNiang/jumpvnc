@@ -188,7 +188,6 @@ export default {
   'viewer.sound.dialog': 'Sound',
   'viewer.sound.playRemote': 'Play remote audio',
   'viewer.sound.volume': 'Volume',
-  'viewer.sound.unsupported': 'Remote audio is not supported for this connection.',
   'viewer.sound.outputFailed': 'Unable to open local audio output.',
   'viewer.sound.stopped': 'Remote audio stopped. Make sure the Windows desktop is unlocked and an audio output device is available.',
   'viewer.clipboard.dialogTitle': 'Text clipboard',

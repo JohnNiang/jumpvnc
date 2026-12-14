@@ -188,7 +188,6 @@ export default {
   'viewer.sound.dialog': '声音',
   'viewer.sound.playRemote': '播放远端声音',
   'viewer.sound.volume': '音量',
-  'viewer.sound.unsupported': '当前连接不支持远端声音',
   'viewer.sound.outputFailed': '无法打开本机音频输出',
   'viewer.sound.stopped': '远端音频已停止，请确认 Windows 桌面已解锁且有可用的播放设备。',
   'viewer.clipboard.dialogTitle': '文本剪贴板',

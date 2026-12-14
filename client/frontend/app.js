@@ -31,7 +31,8 @@ const list = $('file-list');
 const selectAllFiles = $('select-all-files');
 const diagnostics = $('session-diagnostics');
 const controls = $('control-center');
-const setSoundDesktop = soundControls($('sound-toggle'), $('sound-dialog'));
+const soundDialog = $('sound-dialog');
+const setSoundDesktop = soundControls($('sound-toggle'), soundDialog);
 
 let client;
 let connected = false;
@@ -833,7 +834,7 @@ window.addEventListener('storage', event => {
 });
 window.mygo.on('toggle-file-transfer', () => {
   if (!connected || !filesAvailable) return;
-  if ($('sound-dialog').open) $('sound-dialog').close();
+  if (soundDialog.open) soundDialog.close();
   if (diagnostics.open) diagnostics.close();
   if (controls.open) controls.close();
   if (!document.querySelector('dialog[open]')) showPanel(activePanel === 'files' ? null : 'files');
@@ -848,6 +849,7 @@ $('send-secure-attention').addEventListener('click', () => {
 $('files-close').addEventListener('click', () => showPanel(null));
 $('settings-close').addEventListener('click', () => showPanel(null));
 window.mygo.on('toggle-desktop-controls', () => {
+  if (soundDialog.open) soundDialog.close();
   if (diagnostics.open) diagnostics.close();
   if (controls.open) controls.close();
   else if (!document.querySelector('dialog[open]')) {
@@ -858,13 +860,14 @@ window.mygo.on('toggle-desktop-controls', () => {
 window.mygo.on('tab-network-status', x => {
   if (diagnostics.open) { diagnostics.close(); return; }
   if (x < 0 || !connected) return;
+  if (soundDialog.open) soundDialog.close();
   if (controls.open) controls.close();
   if (document.querySelector('dialog[open]')) return;
   diagnostics.style.setProperty('--monitor-x', x + 'px');
   diagnostics.showModal();
 });
 $('diagnostics-close').addEventListener('click', () => diagnostics.close());
-for (const dialog of [controls, diagnostics]) {
+for (const dialog of [controls, diagnostics, soundDialog]) {
   dialog.addEventListener('click', event => {
     if (dialog === controls && event.target.closest('button')) { controls.close(); return; }
     if (event.target !== dialog) return;
