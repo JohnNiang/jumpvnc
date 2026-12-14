@@ -93,6 +93,8 @@ test('backend messages translate exact sources and wrapped errors', () => {
     'Connect to jump host bastion: Read private key: open id: no such file');
   assert.equal(localizeBackendMessage('已上传 1 项，a.txt: 远程目录已有同名文件'),
     'Uploaded 1 item, a.txt: A file with the same name already exists in the remote folder.');
+  assert.equal(localizeBackendMessage('已上传 0 项，a.txt: 清理未完成的上传文件失败: permission denied'),
+    'Uploaded 0 items, a.txt: Failed to remove the incomplete upload: permission denied');
   assert.equal(localizeBackendMessage('unknown backend message'), 'unknown backend message');
   setLocale('zh-CN', { persist: false });
   assert.equal(localizeImportError('lab.svnc: 第 2 个连接: 请填写有效的服务器地址'),

@@ -156,6 +156,9 @@ summary { cursor: pointer; }
 #files-panel.dropping .drop-target { color: var(--accent); border-color: var(--accent); background: #f3faf7; }
 #transfer-area { flex: none; padding: 0 17px 14px; color: #8c96a3; overflow-wrap: anywhere; font-size: 11px; }
 #transfer-area.error { color: #bb5555; }
+.transfer-details { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+#transfer-message { min-width: 0; line-height: 1.5; }
+#cancel-upload { flex: none; padding: 6px 10px; color: #374151; }
 progress { width: 100%; height: 5px; margin-bottom: 6px; }
 
 dialog { max-height: calc(100dvh - 40px); overflow: auto; border: 1px solid #e1e5ea; background: #fff; color: inherit; border-radius: 12px; padding: 22px; width: 310px; box-shadow: 0 16px 60px #0002; }

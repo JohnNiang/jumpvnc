@@ -62,7 +62,10 @@
       <div class="drop-target"><span aria-hidden="true">↑</span><span id="drop-label" data-i18n="viewer.files.dropHere">将文件拖到这里上传</span></div>
       <footer id="transfer-area" aria-live="polite" hidden>
         <progress id="progress" hidden></progress>
-        <div id="transfer-message"></div>
+        <div class="transfer-details">
+          <div id="transfer-message"></div>
+          <button type="button" id="cancel-upload" data-i18n="viewer.files.cancelUpload" hidden>取消上传</button>
+        </div>
       </footer>
     </aside>
     <aside id="settings-panel" class="side-panel" aria-label="设置" data-i18n-aria-label="viewer.settings.title" hidden>

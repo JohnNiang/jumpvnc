@@ -246,20 +246,34 @@ func (v *Viewer) Mkdir(ctx context.Context, dir, name string) error {
 	}
 	return state.desktop.Mkdir(dir, name)
 }
-func (v *Viewer) UploadDialog(ctx context.Context, dir string) (int, error) {
+func (v *Viewer) UploadDialog(ctx context.Context, dir string) (UploadResult, error) {
 	state, err := v.caller(ctx)
 	if err != nil {
-		return 0, err
+		return UploadResult{}, err
 	}
 	return state.desktop.UploadDialog(ctx, dir)
 }
-func (v *Viewer) UploadDrop(ctx context.Context, paths []string, dir string) (int, error) {
+func (v *Viewer) UploadDrop(ctx context.Context, paths []string, dir string) (UploadResult, error) {
 	state, err := v.caller(ctx)
 	if err != nil {
-		return 0, err
+		return UploadResult{}, err
 	}
 	return state.desktop.UploadDrop(ctx, paths, dir)
 }
+
+func (v *Viewer) CancelUpload(ctx context.Context, id string) error {
+	state, err := v.caller(ctx)
+	if err != nil {
+		return err
+	}
+	s, err := state.desktop.fileSession()
+	if err != nil {
+		return err
+	}
+	s.cancelUpload(id)
+	return nil
+}
+
 func (v *Viewer) Download(ctx context.Context, path string) (bool, error) {
 	state, err := v.caller(ctx)
 	if err != nil {

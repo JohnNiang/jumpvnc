@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"errors"
-	"fmt"
 	"log"
 	"os"
 	"path"
@@ -117,43 +116,26 @@ func (d *Desktop) Mkdir(directory, name string) error {
 	return s.files.Mkdir(path.Join(directory, name))
 }
 
-func (d *Desktop) UploadDialog(ctx context.Context, directory string) (int, error) {
+func (d *Desktop) UploadDialog(ctx context.Context, directory string) (UploadResult, error) {
 	s, err := d.fileSession()
 	if err != nil {
-		return 0, err
+		return UploadResult{}, err
 	}
 	files, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 		Parent: mygo.CallerWindow(ctx), Title: "选择上传文件", Multiple: true,
 	})
 	if err != nil || len(files) == 0 {
-		return 0, err
+		return UploadResult{}, err
 	}
-	return uploadFiles(s, mygo.CallerPage(ctx), files, directory)
+	return s.uploadFiles(ctx, files, directory, func(p Progress) { transferProgress.EmitPage(mygo.CallerPage(ctx), p) })
 }
 
-func (d *Desktop) UploadDrop(ctx context.Context, files []string, directory string) (int, error) {
+func (d *Desktop) UploadDrop(ctx context.Context, files []string, directory string) (UploadResult, error) {
 	s, err := d.fileSession()
 	if err != nil {
-		return 0, err
+		return UploadResult{}, err
 	}
-	return uploadFiles(s, mygo.CallerPage(ctx), files, directory)
-}
-
-func uploadFiles(s *session, page *mygo.Page, files []string, directory string) (int, error) {
-	if _, err := remotePath(directory); err != nil {
-		return 0, err
-	}
-	if !s.busy.CompareAndSwap(false, true) {
-		return 0, errors.New("另一个传输正在进行")
-	}
-	defer s.busy.Store(false)
-	for i, file := range files {
-		err := s.upload(file, directory, func(p Progress) { transferProgress.EmitPage(page, p) })
-		if err != nil {
-			return i, fmt.Errorf("已上传 %d 项，%s: %w", i, path.Base(file), err)
-		}
-	}
-	return len(files), nil
+	return s.uploadFiles(ctx, files, directory, func(p Progress) { transferProgress.EmitPage(mygo.CallerPage(ctx), p) })
 }
 
 func (d *Desktop) Download(ctx context.Context, remote string) (bool, error) {

@@ -11,7 +11,7 @@ import { nativeRFB } from './native-rfb.js';
 import { audioRFB } from './system-audio.js';
 import { soundControls } from './sound-controls.js';
 import { videoRFB } from './video-rfb.js';
-import { fileLocationPath, fileLocationNote, fileActions } from './file-location.js';
+import { fileLocationPath, fileLocationNote, fileActions, bindFileDrop } from './file-location.js';
 import { automaticClipboard, cursorPreference, displayPreference, writePreference } from './preferences.js';
 import { clipboardSync } from './clipboard.js';
 import { desktopDisconnectMessage } from './windows-recovery.js';
@@ -53,7 +53,7 @@ let selection;
 let listRequest = 0;
 let connectionRevision = 0;
 let transferring = false;
-let dragTimer;
+let uploadID;
 let pendingDrop;
 let stopPerformance;
 let activePanel = null;
@@ -546,6 +546,7 @@ function resetDesktop(message = '', detail = '') {
   connected = false;
   filesAvailable = false;
   transferring = false;
+  uploadID = undefined;
   showPanel(null);
   resetPerformance();
   stopClipboard();
@@ -688,6 +689,10 @@ async function readDirectory(target) {
 }
 
 function transferMessage(text, error = false) {
+  uploadID = undefined;
+  $('cancel-upload').hidden = true;
+  $('cancel-upload').disabled = false;
+  $('cancel-upload').textContent = t('viewer.files.cancelUpload');
   $('transfer-area').hidden = !text;
   $('transfer-area').classList.toggle('error', error);
   $('progress').hidden = true;
@@ -724,8 +729,32 @@ function download() {
   }, target, false);
 }
 
-window.mygo.on('transfer-progress', ({ name, done, total }) => {
+async function upload(method, ...args) {
+  const { count, canceled } = await call(method, ...args);
+  if (canceled) return count ? t('viewer.files.uploadStopped', { count }) : t('viewer.files.uploadCanceled');
+  return count ? t('viewer.files.uploaded', { count }) : '';
+}
+
+$('cancel-upload').addEventListener('click', async () => {
+  if (!uploadID) return;
+  const id = uploadID;
+  const button = $('cancel-upload');
+  button.disabled = true;
+  button.textContent = t('viewer.files.canceling');
+  try {
+    await call('CancelUpload', id);
+  } catch (err) {
+    if (uploadID !== id) return;
+    button.disabled = false;
+    button.textContent = t('viewer.files.cancelUpload');
+    window.alert(errorMessage(err));
+  }
+});
+
+window.mygo.on('transfer-progress', ({ name, done, total, uploadID: id }) => {
   if (!transferring || !connected) return;
+  uploadID = id;
+  $('cancel-upload').hidden = !id;
   const progress = $('progress');
   progress.hidden = false;
   progress.max = Math.max(1, total);
@@ -733,11 +762,10 @@ window.mygo.on('transfer-progress', ({ name, done, total }) => {
   $('transfer-message').textContent = name + ' · ' + formatSize(done) + ' / ' + formatSize(total);
 });
 
-window.mygo.on('mygo:file-drop', ({ paths, x, y }) => {
-  filesPanel.classList.remove('dropping');
-  if ($('upload').disabled || !document.elementFromPoint(x, y)?.closest('#files-panel') ||
-      !paths.length || $('drop-dialog').open) return;
-  pendingDrop = { paths, target: directory };
+bindFileDrop(filesPanel, () => {
+  if (!filesPanel.hidden && !$('upload').disabled && !$('drop-dialog').open) return directory;
+}, (paths, target) => {
+  pendingDrop = { paths, target };
   $('drop-destination').textContent = t('viewer.files.dropDestination', {
     path: fileLocationPath(fileLocation, directory) || directory,
   });
@@ -754,17 +782,7 @@ $('drop-dialog').addEventListener('close', () => {
   const drop = pendingDrop;
   pendingDrop = undefined;
   if (!drop || $('upload').disabled || $('drop-dialog').returnValue !== 'upload') return;
-  transfer(async () => {
-    const count = await call('UploadDrop', drop.paths, drop.target);
-    return t('viewer.files.uploaded', { count });
-  }, drop.target, true);
-});
-
-filesPanel.addEventListener('dragover', (event) => {
-  if ($('upload').disabled || !event.dataTransfer.types.includes('Files')) return;
-  filesPanel.classList.add('dropping');
-  clearTimeout(dragTimer);
-  dragTimer = setTimeout(() => filesPanel.classList.remove('dropping'), 160);
+  transfer(() => upload('UploadDrop', drop.paths, drop.target), drop.target, true);
 });
 
 form.addEventListener('submit', event => {
@@ -856,10 +874,7 @@ $('disconnect').addEventListener('click', () => disconnect());
 $('refresh').addEventListener('click', () => readDirectory(directory));
 $('upload').addEventListener('click', () => {
   const target = directory;
-  transfer(async () => {
-    const count = await call('UploadDialog', target);
-    return count ? t('viewer.files.uploaded', { count }) : '';
-  }, target, true);
+  transfer(() => upload('UploadDialog', target), target, true);
 });
 $('download').addEventListener('click', download);
 $('mkdir').addEventListener('click', () => {
