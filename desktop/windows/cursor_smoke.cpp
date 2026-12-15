@@ -24,7 +24,28 @@ extern "C" void rfbCloseClient(rfbClientPtr) { check(false, "unexpected client c
 extern "C" void rfbStatRecordEncodingSent(rfbClientPtr, uint32_t, int, int) {}
 extern "C" void rfbMakeRichCursorFromXCursor(rfbScreenInfoPtr, rfbCursorPtr) { check(false, "unexpected conversion"); }
 static rfbCursorPtr cursorFor(rfbClientPtr cl) { return cl->screen->cursor; }
+static void checkInvertedCursor() {
+    // An XOR stroke at the left edge, with an ordinary white pixel above it
+    // and a translucent shadow below it. The outline must not wrap rows.
+    unsigned char black[4 * 3 * 4]{}, white[4 * 3 * 4]{}, alpha[12]{};
+    char mask[12]{};
+    std::fill_n(white, sizeof white, 255);
+    std::fill_n(black, 3, 255);
+    std::fill_n(black + 4 * 4, 3, 255);
+    std::fill_n(white + 4 * 4, 3, 0);
+    std::fill_n(white + 8 * 4, 3, 191);
+    recoverCursorPixels(black, white, alpha, mask, 4, 3);
+    for (int c = 0; c < 3; ++c) {
+        check(black[4 * 4 + c] == 0, "inverted stroke disappeared on white");
+        check(black[5 * 4 + c] == 255, "missing outline on dark backgrounds");
+        check(black[c] == 255 && black[8 * 4 + c] == 0, "changed normal cursor colors");
+    }
+    check(alpha[4] == 255 && alpha[5] == 255 && mask[4] == 'x' && mask[5] == 'x', "missing stroke or outline");
+    check(alpha[0] == 255 && alpha[8] == 64 && mask[8] == ' ', "changed neighboring opacity");
+    check(alpha[3] == 0 && alpha[6] == 0 && mask[3] == ' ' && mask[6] == ' ', "outline spread or wrapped");
+}
 int main() {
+    checkInvertedCursor();
     check(classifyCursor(true, false) == CursorPresentation::Separate, "visible system cursor needs a shape");
     check(classifyCursor(true, true) == CursorPresentation::Embedded, "captured cursor must not be drawn twice");
     check(classifyCursor(false, false) == CursorPresentation::Hidden &&
@@ -33,7 +54,7 @@ int main() {
     const unsigned char white[] = {191, 159, 143, 0, 255, 255, 255, 0, 12, 34, 56, 0};
     unsigned char alpha[3]{};
     char mask[3]{};
-    recoverCursorPixels(black, white, alpha, mask, 3);
+    recoverCursorPixels(black, white, alpha, mask, 3, 1);
     check(alpha[0] == 128 && alpha[1] == 0 && alpha[2] == 255, "lost partial alpha");
     check(black[0] == 128 && black[1] == 64 && black[2] == 32, "wrong unpremultiplication");
     check(mask[0] == 'x' && mask[1] == ' ' && mask[2] == 'x', "legacy mask");

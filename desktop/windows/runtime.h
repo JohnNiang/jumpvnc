@@ -320,7 +320,7 @@ static void pollCursor(rfbScreenInfoPtr screen, bool cursorInFrame, CursorPresen
         std::vector<char> source(w * h, ' '), mask(w * h, ' ');
         std::vector<unsigned char> alpha(w * h);
         auto white = (unsigned char *)bits;
-        recoverCursorPixels(pixels.data(), white, alpha.data(), mask.data(), (size_t)w * h);
+        recoverCursorPixels(pixels.data(), white, alpha.data(), mask.data(), w, h);
         auto cursor = rfbMakeXCursor(w, h, source.data(), mask.data());
         if (cursor) {
             cursor->richSource = (unsigned char *)malloc(pixels.size());
