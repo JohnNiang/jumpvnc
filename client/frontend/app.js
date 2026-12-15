@@ -14,7 +14,7 @@ import { videoRFB } from './video-rfb.js';
 import { fileLocationPath, fileLocationNote, fileActions, bindFileDrop } from './file-location.js';
 import { automaticClipboard, cursorPreference, displayPreference, writePreference } from './preferences.js';
 import { clipboardSync } from './clipboard.js';
-import { desktopDisconnectMessage } from './windows-recovery.js';
+import { desktopDisconnectMessage, desktopDisconnectState } from './windows-recovery.js';
 import { getLocale, initializeI18n, t } from './i18n.js';
 import { errorText as errorMessage } from './backend-messages.js';
 
@@ -548,6 +548,7 @@ function attachDesktop(profile, connection) {
 }
 
 function resetDesktop(message = '', detail = '') {
+  const state = desktopDisconnectState({ connected, fromJumpServer, fromJumpServerFile, message });
   setSoundDesktop(undefined);
   connecting = false;
   connected = false;
@@ -571,9 +572,13 @@ function resetDesktop(message = '', detail = '') {
   $('connection-view').hidden = false;
   $('connection-endpoint').textContent = t('viewer.settings.notConnected');
   $('connection-backend').textContent = '';
-  status(t('viewer.status.notConnected'));
+  status(state.title);
+  if (state.hint) $('state-endpoint').textContent = state.hint;
+  $('reconnect').hidden = !state.reconnect;
+  $('edit-connection').hidden = !state.edit;
+  $('close-tab').hidden = state.reconnect;
   showFilesOffline();
-  showConnectionError(message, detail);
+  showConnectionError(state.error, detail);
 }
 
 async function disconnect(message = '', detail = '') {
@@ -933,6 +938,7 @@ form.elements.protocol.addEventListener('change', changeProtocol);
 form.elements.sshTunnel.addEventListener('change', changeProtocol);
 
 $('reconnect').addEventListener('click', () => connect({ reloadSaved: true }));
+$('close-tab').addEventListener('click', () => window.mygo.call('Manager.CloseCurrentTab').catch(console.error));
 $('edit-connection').addEventListener('click', showConnectionForm);
 $('connection-cancel').addEventListener('click', cancelConnectionForm);
 $('connection-dialog').addEventListener('cancel', event => { event.preventDefault(); cancelConnectionForm(); });

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  authorizeRecoveredDesktop, desktopDisconnectMessage, displayProfile, DisplayTransportClosed, recoverWindowsDisplay,
+  authorizeRecoveredDesktop, desktopDisconnectMessage, desktopDisconnectState, displayProfile, DisplayTransportClosed, recoverWindowsDisplay,
   waitForSignal, windowsLoginTransition,
 } from './windows-recovery.js';
 
@@ -11,6 +11,31 @@ test('distinguishes clean disconnects, transport loss and specific protocol erro
     '与服务器的连接意外中断，请重新连接。');
   assert.equal(desktopDisconnectMessage(false, false, 'Unsupported security types (types: 19)'),
     'Unsupported security types (types: 19)');
+});
+
+test('a connected JumpServer launch must return to JumpServer after any disconnect', () => {
+  for (const message of ['', desktopDisconnectMessage(true, true), desktopDisconnectMessage(true, false)]) {
+    const state = desktopDisconnectState({ connected: true, fromJumpServer: true, message });
+    assert.deepEqual(state, {
+      title: '会话已断开', hint: '请返回 JumpServer 重新连接。', error: '', reconnect: false, edit: false,
+    });
+  }
+});
+
+test('initial failures keep diagnostics and downloaded files can reconnect without editing the grant', () => {
+  const failure = desktopDisconnectState({ connected: false, fromJumpServer: true, message: 'Connection refused' });
+  assert.equal(failure.error, 'Connection refused');
+  assert.equal(failure.reconnect, true);
+  assert.equal(failure.edit, false);
+  const file = desktopDisconnectState({ connected: true, fromJumpServer: true, fromJumpServerFile: true, message: '' });
+  assert.equal(file.reconnect, true);
+  assert.equal(file.edit, false);
+});
+
+test('local connections keep their disconnect reason, reconnect and settings', () => {
+  const message = desktopDisconnectMessage(true, true);
+  const state = desktopDisconnectState({ connected: true, fromJumpServer: false, message });
+  assert.deepEqual(state, { title: '未连接', error: message, reconnect: true, edit: true });
 });
 
 function deferred() {

@@ -205,6 +205,18 @@ func (m *Manager) openViewerTab(server Server, launch *jumpServerLaunch) error {
 	return nil
 }
 
+func (m *Manager) CloseCurrentTab(ctx context.Context) {
+	page := mygo.CallerPage(ctx)
+	mygo.RunOnMain(func() {
+		for i, tab := range m.tabs {
+			if i > 0 && tab.view.Page() == page {
+				m.closeTab(i)
+				return
+			}
+		}
+	})
+}
+
 func (m *Manager) closeTab(i int) {
 	if i <= 0 || i >= len(m.tabs) {
 		return

@@ -51,6 +51,15 @@ export function desktopDisconnectMessage(connected, clean, reason) {
   return reason || t('viewer.status.retry');
 }
 
+export function desktopDisconnectState({ connected, fromJumpServer, fromJumpServerFile, message }) {
+  // Direct launches consume a one-time grant. Downloaded files may be reusable.
+  if (connected && fromJumpServer && !fromJumpServerFile) {
+    return { title: t('viewer.state.sessionEnded'), hint: t('viewer.state.returnToJumpServer'),
+      error: '', reconnect: false, edit: false };
+  }
+  return { title: t('viewer.status.notConnected'), error: message, reconnect: true, edit: !fromJumpServer };
+}
+
 // A new console may show a different user. Keep noVNC input disabled and the
 // screen hidden in the caller until the authenticated SSH channel confirms it.
 export function authorizeRecoveredDesktop(rfb, signal, verify, remaining = 12000) {

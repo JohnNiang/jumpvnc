@@ -64,7 +64,7 @@ button.danger:hover:enabled { background: #fff4f4; }
 #connect-form { width: 100%; }
 .connection-state { max-width: 480px; padding: 28px; text-align: center; }
 .connection-state h2 { font-size: 18px; font-weight: 550; color: #626c79; }
-#state-endpoint { margin-top: 12px; color: #929aa6; overflow-wrap: anywhere; }
+#state-endpoint { margin-top: 12px; color: #586572; overflow-wrap: anywhere; }
 #state-error { margin-top: 18px; line-height: 1.6; color: #ba5555; overflow-wrap: anywhere; }
 #cancel-recovery { margin-top: 22px; }
 #state-actions { display: flex; justify-content: center; gap: 9px; margin-top: 22px; }
