@@ -7,6 +7,36 @@ import (
 	"github.com/egoist/mygo"
 )
 
+func TestViewerSuppressesLocalMenuOnFiles(t *testing.T) {
+	event := &mygo.ContextMenuEvent{SelectionText: "test.txt"}
+	filterViewerContextMenu(event)
+	if !event.DefaultPrevented() {
+		t.Fatal("viewer offered a web view menu over a file name")
+	}
+}
+
+func TestViewerContextMenuKeepsOnlyTextEditing(t *testing.T) {
+	menu := mygo.NewMenu([]*mygo.MenuItem{
+		{ID: mygo.ContextMenuReload, Label: "重新加载"},
+		{ID: mygo.ContextMenuSearchWeb},
+		{ID: mygo.ContextMenuShare},
+		{ID: "WKMenuItemIdentifierTranslate"},
+		{ID: mygo.ContextMenuCopy},
+		{ID: mygo.ContextMenuPaste},
+	})
+	event := &mygo.ContextMenuEvent{Menu: menu, Editable: true}
+	filterViewerContextMenu(event)
+	if event.DefaultPrevented() {
+		t.Fatal("viewer blocked the text editing menu")
+	}
+	for _, item := range menu.Items() {
+		want := item.ID == mygo.ContextMenuCopy || item.ID == mygo.ContextMenuPaste
+		if item.IsVisible() != want {
+			t.Errorf("menu item %q visibility = %t, want %t", item.ID, item.IsVisible(), want)
+		}
+	}
+}
+
 func TestClosingTabPreservesOtherDesktop(t *testing.T) {
 	newSession := func() *session {
 		ctx, cancel := context.WithCancel(t.Context())

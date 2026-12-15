@@ -177,6 +177,23 @@ func (m *Manager) SetTabFiles(ctx context.Context, available, open, transferring
 
 func (m *Manager) openTab(server Server) error { return m.openViewerTab(server, nil) }
 
+func filterViewerContextMenu(e *mygo.ContextMenuEvent) {
+	// Reload would start a second connection while this tab still owns the first.
+	// Only text fields need a local menu. The remote desktop handles its own clicks.
+	if !e.Editable {
+		e.PreventDefault()
+		return
+	}
+	for _, item := range e.Menu.Items() {
+		switch item.ID {
+		case mygo.ContextMenuUndo, mygo.ContextMenuRedo, mygo.ContextMenuCut, mygo.ContextMenuCopy,
+			mygo.ContextMenuPaste, mygo.ContextMenuPasteAndMatchStyle, mygo.ContextMenuDelete, mygo.ContextMenuSelectAll:
+			continue
+		}
+		item.SetVisible(false)
+	}
+}
+
 func (m *Manager) openViewerTab(server Server, launch *jumpServerLaunch) error {
 	for i, tab := range m.tabs {
 		if tab.serverID == server.ID {
@@ -191,6 +208,7 @@ func (m *Manager) openViewerTab(server Server, launch *jumpServerLaunch) error {
 		return err
 	}
 	page := view.Page()
+	page.OnContextMenu(filterViewerContextMenu)
 	m.viewer.mu.Lock()
 	m.viewer.sessions[page] = &viewerSession{launch: launch, desktop: &Desktop{}, server: server, store: m.store}
 	m.viewer.mu.Unlock()

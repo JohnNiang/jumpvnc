@@ -637,6 +637,8 @@ function renderBreadcrumbs() {
   crumbs.scrollLeft = crumbs.scrollWidth;
 }
 
+// WebKit can activate a file checkbox on right-click when the native menu is suppressed.
+filesPanel.addEventListener('auxclick', event => event.preventDefault());
 selectAllFiles.addEventListener('change', () => {
   for (const box of list.querySelectorAll('input')) box.checked = selectAllFiles.checked;
   syncControls();
