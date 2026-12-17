@@ -36,29 +36,37 @@ test('custom and older servers do not claim their directory is HOME', () => {
   assert.doesNotMatch(fileLocationNote(undefined), /HOME/);
 });
 
-test('a file dropped near the panel bottom uses the DOM target, not window coordinates', () => {
+test('native and web view drops must land in the active upload panel', () => {
   const view = new EventTarget();
   let nativeDrop;
-  view.mygo = { on(name, fn) { assert.equal(name, 'mygo:file-drop'); nativeDrop = fn; } };
+  view.mygo = { on(name, fn) { assert.equal(name, 'viewer-file-drop'); nativeDrop = fn; } };
   const panel = Object.assign(new EventTarget(), {
-    ownerDocument: { defaultView: view },
+    ownerDocument: {
+      defaultView: view,
+      elementFromPoint: (x, y) => x >= 830 && y >= 0 && y < 748 ? panel : null,
+    },
     classList: { remove() {} },
     contains: element => element === panel,
   });
   let directory = '/工作';
   const confirmations = [];
   bindFileDrop(panel, () => directory, (...args) => confirmations.push(args));
-  const drop = (inside = true) => {
+  const drop = (inside = true, files = [{}]) => {
     const event = new Event('drop', { cancelable: true });
     Object.defineProperty(event, 'target', { value: inside ? panel : view });
-    event.dataTransfer = { files: [{}] };
+    event.dataTransfer = { files };
     view.dispatchEvent(event);
     return event.defaultPrevented;
   };
-  // In a 748px web view the native tab bar shifts y=730 past the viewport.
-  const bridge = () => nativeDrop({ x: 950, y: 762, paths: ['/tmp/验收.txt'] });
-  assert.equal(drop(), true);
+  const bridge = (x = 950, y = 730) => nativeDrop({ x, y, paths: ['/tmp/验收.txt'] });
+  // Finder can drop directly on the native window without a DOM drop.
+  bridge(400);
+  bridge(950, -10);
+  assert.equal(drop(false, []), false);
   bridge();
+  assert.deepEqual(confirmations, [[['/tmp/验收.txt'], '/工作']]);
+  confirmations.length = 0;
+  assert.equal(drop(), true);
   bridge();
   assert.equal(drop(false), false);
   bridge();
@@ -66,6 +74,7 @@ test('a file dropped near the panel bottom uses the DOM target, not window coord
   directory = '/other';
   bridge();
   directory = undefined;
+  bridge();
   assert.equal(drop(), false);
   bridge();
   assert.deepEqual(confirmations, [[['/tmp/验收.txt'], '/工作']]);

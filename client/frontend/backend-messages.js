@@ -8,6 +8,7 @@ const english = new Map(Object.entries({
   '剪贴板文本超过 1 MiB': 'Clipboard text exceeds 1 MiB.',
   '剪贴板包含无效文本': 'Clipboard contains invalid text.',
   '远程路径无效': 'Invalid remote path.',
+  '无权访问此目录': 'You do not have permission to access this folder.',
   '文件名无效': 'Invalid file name.',
   '本地文件路径无效': 'Invalid local file path.',
   '请选择普通文件': 'Select a regular file.',

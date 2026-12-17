@@ -86,6 +86,9 @@ func (s *session) list(directory string) ([]FileEntry, error) {
 		return nil, err
 	}
 	entries, err := s.files.ReadDir(directory)
+	if errors.Is(err, os.ErrPermission) {
+		return nil, errors.New("无权访问此目录")
+	}
 	if err != nil {
 		return nil, err
 	}

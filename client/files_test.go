@@ -47,6 +47,21 @@ func uploadTestSession(t *testing.T, handlers sftp.Handlers) *session {
 	return &session{ctx: t.Context(), files: files}
 }
 
+type deniedDirectory struct{}
+
+func (deniedDirectory) Filelist(*sftp.Request) (sftp.ListerAt, error) {
+	return nil, sftp.ErrSSHFxPermissionDenied
+}
+
+func TestListPermissionDenied(t *testing.T) {
+	handlers := sftp.InMemHandler()
+	handlers.FileList = deniedDirectory{}
+	s := uploadTestSession(t, handlers)
+	if _, err := s.list("/"); err == nil || err.Error() != "无权访问此目录" {
+		t.Fatalf("unexpected directory error: %v", err)
+	}
+}
+
 func TestCancelUploadBatch(t *testing.T) {
 	s := uploadTestSession(t, sftp.InMemHandler())
 	files := s.files

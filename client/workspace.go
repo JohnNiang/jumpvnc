@@ -18,6 +18,7 @@ const (
 var networkStatus = mygo.NewEvent[float32]("tab-network-status")
 var toggleControls = mygo.NewEvent[bool]("toggle-desktop-controls")
 var toggleFiles = mygo.NewEvent[bool]("toggle-file-transfer")
+var viewerFileDrop = mygo.NewEvent[mygo.FileDropEvent]("viewer-file-drop")
 var libraryTitleBar = mygo.NewEvent[ui.TitleBar]("library-titlebar")
 var libraryShown = mygo.NewEvent[bool]("library-shown")
 
@@ -59,6 +60,19 @@ func (m *Manager) showWindow() {
 	})
 	m.window = win
 	win.OnClose(m.confirmWindowClose)
+	win.OnFileDrop(func(event *mygo.FileDropEvent) {
+		if m.selected <= 0 || m.selected >= len(m.tabs) || event.Y < tabBarHeight {
+			return
+		}
+		tab := m.tabs[m.selected]
+		if !tab.filesOpen || !tab.filesAvailable || tab.transferring {
+			return
+		}
+		// MyGo reports both native and WebView drops relative to the window.
+		drop := *event
+		drop.Y -= tabBarHeight
+		viewerFileDrop.EmitPage(tab.view.Page(), drop)
+	})
 	win.OnClosed(func() {
 		for _, tab := range m.tabs {
 			m.viewer.detach(tab.view.Page())

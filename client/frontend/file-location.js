@@ -22,11 +22,9 @@ export function fileLocationNote(location) {
   return location.home ? t('viewer.files.note.home') : t('viewer.files.note.default');
 }
 
-// MyGo includes the native tab bar in drop coordinates. Use the DOM event
-// to decide where the drop landed, and the bridge only for local paths.
 export function bindFileDrop(panel, getTarget, confirm) {
   const view = panel.ownerDocument.defaultView;
-  let target;
+  let pageDrop;
   let timer;
   panel.addEventListener('dragover', event => {
     if (!getTarget() || !event.dataTransfer?.types.includes('Files')) return;
@@ -38,12 +36,22 @@ export function bindFileDrop(panel, getTarget, confirm) {
   });
   view.addEventListener('drop', event => {
     panel.classList.remove('dropping');
-    target = panel.contains(event.target) && event.dataTransfer?.files.length ? getTarget() : undefined;
-    if (target) event.preventDefault();
+    const directory = getTarget();
+    // Text drops and drops on a closed panel have no matching file event.
+    if (!directory || !event.dataTransfer?.files.length) {
+      pageDrop = undefined;
+      return;
+    }
+    pageDrop = { directory: panel.contains(event.target) ? directory : undefined };
+    if (pageDrop.directory) event.preventDefault();
   }, true);
-  view.mygo.on('mygo:file-drop', ({ paths }) => {
-    const directory = target;
-    target = undefined;
-    if (directory && directory === getTarget() && paths.length) confirm(paths, directory);
+  // Native drops may never reach the DOM. When they do, keep the directory
+  // captured at drop time and reject a change before the paths arrive.
+  view.mygo.on('viewer-file-drop', ({ paths, x, y }) => {
+    const drop = pageDrop;
+    pageDrop = undefined;
+    const directory = getTarget();
+    if (!directory || !paths.length || (drop && drop.directory !== directory)) return;
+    if (panel.contains(panel.ownerDocument.elementFromPoint(x, y))) confirm(paths, directory);
   });
 }

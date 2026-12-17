@@ -87,6 +87,7 @@ test('backend messages translate exact sources and wrapped errors', () => {
     '研发: lab.SVNC: Connection 2: Enter a valid server address.');
   assert.equal(localizeImportError('lab.svnc: 无效的 .svnc 配置: json: unknown field "serverr"'),
     'lab.svnc: Invalid .svnc configuration: json: unknown field "serverr"');
+  assert.equal(localizeBackendMessage('无权访问此目录'), 'You do not have permission to access this folder.');
   assert.equal(localizeBackendMessage('读取私钥: open private.svnc: permission denied'),
     'Read private key: open private.svnc: permission denied');
   assert.equal(localizeBackendMessage('连接跳板机 bastion: 读取私钥: open id: no such file'),
@@ -100,4 +101,5 @@ test('backend messages translate exact sources and wrapped errors', () => {
   assert.equal(localizeImportError('lab.svnc: 第 2 个连接: 请填写有效的服务器地址'),
     'lab.svnc: 第 2 个连接: 请填写有效的服务器地址');
   assert.equal(localizeBackendMessage('已有连接，请先断开'), '已有连接，请先断开');
+  assert.equal(localizeBackendMessage('无权访问此目录'), '无权访问此目录');
 });
