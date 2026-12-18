@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the prebuilt JumpVNC Server package for the current X11 desktop user.
+# Install the prebuilt JumpVNC Server package for the current Linux desktop user.
 set -euo pipefail
 umask 077
 
@@ -7,7 +7,7 @@ usage() {
     cat <<'HELP'
 JumpVNC Server Linux installer
 Usage: bash install.sh [--no-start | --info]
-  --no-start  Install now; start automatically at the next X11 desktop login.
+  --no-start  Install now; start automatically at the next graphical desktop login.
   --info      Show this user's current connection information and VNC password.
   --help      Show this help.
 Run as the desktop user. The installer requests sudo for system files and dependencies.
@@ -23,7 +23,7 @@ case "${1:-}" in
 esac
 [[ $# -le 1 ]] || { usage >&2; exit 2; }
 [[ $(uname -s) == Linux ]] || { echo 'This package requires Linux.' >&2; exit 1; }
-[[ $EUID -ne 0 ]] || { echo '请在 X11 桌面终端以普通用户运行 bash install.sh，脚本会按需调用 sudo。' >&2; exit 1; }
+[[ $EUID -ne 0 ]] || { echo '请在图形桌面终端以普通用户运行 bash install.sh，脚本会按需调用 sudo。' >&2; exit 1; }
 account=$(id -un)
 prefix=/opt/jumpvnc
 state="/var/lib/jumpvnc/$account"
@@ -33,8 +33,8 @@ if [[ $mode == info ]]; then
 fi
 [[ -n ${HOME:-} && $HOME != / ]] || { echo '需要有效的桌面用户主目录。' >&2; exit 1; }
 if [[ $mode != no-start ]]; then
-    [[ -n ${DISPLAY:-} && ${XDG_SESSION_TYPE:-x11} != wayland ]] || {
-        echo '请在已登录的 X11 桌面终端运行；也可使用 --no-start，待下次图形登录启动。' >&2; exit 1;
+    [[ -n ${DISPLAY:-} || -n ${WAYLAND_DISPLAY:-} ]] || {
+        echo '请在已登录的图形桌面终端运行；也可使用 --no-start，待下次图形登录启动。' >&2; exit 1;
     }
     systemctl --user show-environment >/dev/null || {
         echo '无法连接 systemd 用户会话；可使用 --no-start 安装，待下次图形登录启动。' >&2; exit 1;
@@ -72,7 +72,7 @@ if ! check_libraries; then
         exit 1
     fi
     sudo apt-get update
-    sudo apt-get install -y libavcodec61 libavutil59 libswscale8 libjpeg62-turbo zlib1g libx11-6 libxtst6 libxfixes3
+    sudo apt-get install -y libavcodec61 libavutil59 libswscale8 libjpeg62-turbo zlib1g libx11-6 libxtst6 libxfixes3 libwayland-client0 libxkbcommon0 libpipewire-0.3-0t64 libsystemd0
     check_libraries || { echo '运行库仍不匹配，安装已停止。' >&2; exit 1; }
 fi
 
@@ -109,7 +109,7 @@ cat > "$config_home/autostart/jumpvnc.desktop" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
 Name=JumpVNC Server
-Comment=Share the current X11 desktop through SSH
+Comment=Share the current Linux desktop through SSH
 Exec=/opt/jumpvnc/bin/jumpvnc-session
 Terminal=false
 X-GNOME-Autostart-enabled=true
@@ -122,4 +122,4 @@ printf '\nJumpVNC 安装完成。\n'
 "$prefix/bin/jumpvnc-server" -connection-info -config "$state/config.yaml"
 printf '\n再次查看连接信息：bash /opt/jumpvnc/install.sh --info\n'
 printf '服务管理：systemctl --user status jumpvnc.service\n'
-printf '请按访问来源放行 TCP 5922。程序会随 X11 桌面登录自动启动。\n'
+printf '请按访问来源放行 TCP 5922。程序会随图形桌面登录自动启动。\n'

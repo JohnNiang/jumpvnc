@@ -30,7 +30,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
-    # Debian 13 supplies FFmpeg 7 and the X11 build/runtime dependencies.
+    # Debian 13 supplies FFmpeg 7 and the X11/Wayland/PipeWire build/runtime dependencies.
     container: debian:trixie-slim
     timeout-minutes: 25
     steps:
@@ -40,6 +40,7 @@ jobs:
           apt-get install -y --no-install-recommends ca-certificates git build-essential cmake pkg-config \
             libjpeg62-turbo-dev zlib1g-dev libavcodec-dev libavutil-dev libswscale-dev ffmpeg \
             libx11-dev libxtst-dev libxfixes-dev \
+            libwayland-dev libwayland-bin libxkbcommon-dev libpipewire-0.3-dev libsystemd-dev \
             xvfb xterm xdotool xauth xclip tigervnc-tools tigervnc-viewer \
             tigervnc-scraping-server openssh-client iproute2 xfonts-base sudo systemd
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -57,7 +58,7 @@ jobs:
         run: |
           go test -race ./...
           go vet ./...
-      - name: Build Agent and X11 backend
+      - name: Build Agent and Linux desktop backend
         run: |
           go build -trimpath -o bin/jumpvnc-server ./cmd/server
           sh desktop/linux/prepare-sources.sh

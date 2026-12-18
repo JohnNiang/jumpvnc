@@ -41,7 +41,7 @@ JumpVNC is in early development. The [SVNC specification](docs/protocol.md) is a
 | **Video encoding** | H.264 video mode on Windows and Linux, with hardware encoding preferred and software fallback. Switch to Sharp mode for text-heavy work. |
 | **Remote audio** | Windows servers stream system audio from the default playback device to the Viewer. |
 
-Linux supports X11 only and rejects Wayland sessions. Windows shares the physical console desktop. Multiple connections share the same desktop. Neither backend supports selecting a monitor, and Windows does not support rotated displays. Linux audio is not supported yet.
+Linux supports X11 and Wayland (native protocols on Hyprland/wlroots and xdg-desktop-portal + PipeWire on GNOME/KDE Plasma 6). Windows shares the physical console desktop. Multiple connections share the same desktop. Neither backend supports selecting a monitor, and Windows does not support rotated displays. Linux audio is not supported yet.
 
 ## Use cases
 

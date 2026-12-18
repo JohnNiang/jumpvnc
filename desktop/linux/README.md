@@ -1,6 +1,12 @@
-# JumpVNC Server Linux X11 桌面后端
+# JumpVNC Server Linux 桌面后端（X11 / Wayland）
 
-`svnc-desktop` 使用固定版本 LibVNCServer 0.9.15 提供 RFB 服务，Xlib 读取当前 X11 桌面，XTEST 注入键鼠，XFIXES 获取光标和剪贴板变化。Go Agent 仍负责 SSH、公钥授权、审计、SFTP 和后端生命周期。
+`svnc-desktop` 使用固定版本 LibVNCServer 0.9.15 提供 RFB 服务，运行时根据会话环境自动选择 X11 或 Wayland 后端：
+- **X11 会话**：Xlib 读取当前 X11 桌面，XTEST 注入键鼠，XFIXES 获取光标和剪贴板变化。
+- **Wayland 会话**：
+  - 支持 `ext-image-copy-capture-v1` + `zwp-virtual-keyboard-v1` + `zwlr-virtual-pointer-v1` 的合成器（如 Hyprland / wlroots 系）：自动走原生 Wayland 后端（含独立光标捕获和 `ext-data-control-v1` 双向剪贴板），无需授权弹窗。
+  - GNOME（Mutter）与 KDE Plasma 6（KWin）等合成器：自动走 `xdg-desktop-portal`（`RemoteDesktop` + `ScreenCast` + `Clipboard`）+ PipeWire 后端，支持 `persist_mode = 2` 持久保存 `restore_token`（保存在密码文件同级的私有状态目录，权限 `0600`），并支持通过 `SVNC_WAYLAND_BACKEND=portal|direct` 手动指定后端。
+
+Go Agent 仍负责 SSH、公钥授权、审计、SFTP 和后端生命周期。
 
 客户端视频模式优先协商 H.264（RFB 编码 50），沿用现有 SSH 桌面通道，无需额外端口。后端通过 FFmpeg 优先尝试 NVIDIA NVENC，再尝试当前用户可访问的 VAAPI render 节点；初始化失败、编码失败或编码器缓冲画面时，自动回退 `libx264` 软件编码。硬编运行失败时用当前画面重建软件 IDR，并通知客户端重置解码器。软件编码也失败时先发一个完整 Raw 矩形，再恢复普通 RFB 编码。
 
@@ -8,12 +14,13 @@
 
 ## 构建和部署
 
-需要 C++17、CMake、pkg-config、FFmpeg 5.1+（libavcodec 59+，含 `libx264` 编码器）、JPEG/zlib，以及 X11、XTEST 和 XFIXES 开发包。LibVNCServer 使用固定提交源码构建并应用编码 50 钩子，不再链接系统 LibVNCServer。Debian 13 可安装：
+需要 C++17、CMake、pkg-config、FFmpeg 5.1+（libavcodec 59+，含 `libx264` 编码器）、JPEG/zlib、X11/XTEST/XFIXES 开发包，以及 Wayland 支持所需的 `wayland-client`、`wayland-scanner`、`xkbcommon`、`libpipewire-0.3` 和 `libsystemd`（可通过 `-DSVNC_ENABLE_WAYLAND=OFF` / `-DSVNC_ENABLE_PORTAL=OFF` 分别关闭）。LibVNCServer 使用固定提交源码构建并应用编码 50 钩子，不再链接系统 LibVNCServer。Debian 13 可安装：
 
 ```sh
 sudo apt-get install ca-certificates git build-essential cmake pkg-config \
   libjpeg62-turbo-dev zlib1g-dev libavcodec-dev libavutil-dev libswscale-dev \
-  libx11-dev libxtst-dev libxfixes-dev
+  libx11-dev libxtst-dev libxfixes-dev libwayland-dev libwayland-bin libxkbcommon-dev \
+  libpipewire-0.3-dev libsystemd-dev
 sh desktop/linux/prepare-sources.sh
 cmake -S desktop/linux -B /tmp/svnc-linux-build -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/svnc-linux-build -j
@@ -47,7 +54,7 @@ printf 'changeMe\n' > "$state/vnc-password.txt"
 - 双向 UTF-8 文本剪贴板，兼容旧客户端 Latin-1。只共享 `CLIPBOARD`，不共享 `PRIMARY`、文件或图像。文本上限为 64 KiB，不支持 X11 INCR 大文本传输。
 - 根窗口尺寸变化使用 NewFBSize 通知支持的客户端；不支持的客户端需重连。X 连接丢失会使后端退出，由 Agent/进程管理器恢复。
 - 最多约每 33ms 全屏读取一次，64×64 分块比较后只标记变化区域。尚未采用 MIT-SHM/XDamage，也没有建立性能优势结论。
-- **本实现只支持 X11。** Wayland 会话被明确拒绝，不能借助 XWayland 共享整个 Wayland 桌面。Wayland 后续需要独立的 Portal/PipeWire 抓屏及输入适配；继续复用 LibVNCServer 和 Go Agent。
+- **Wayland 支持范围**：已包含两套 Wayland 后端——原生协议后端（Hyprland / wlroots 系，已在 Omarchy 4.6 实机验收）与 `xdg-desktop-portal` + PipeWire 后端（GNOME / KDE Plasma 6，首次共享需在桌面确认授权并自动持久化 `restore_token`，尚需在真实 GNOME / KDE Plasma 6 桌面实机验收）。Portal 运行在已登录用户会话中，不支持接管 GDM/SDDM 系统登录页。
 - 尚需在目标发行版和实体桌面验收多屏布局、不同键盘布局、锁屏/解锁及休眠恢复。Xvfb 验收不等同于这些场景的实机验收。
 
 后端使用 Linux parent-death signal 跟随 Agent 退出，也支持 SIGINT/SIGTERM。托管后端退出会导致 Agent 退出，避免保留失效的桌面入口。

@@ -41,7 +41,7 @@ JumpVNC 仍在早期开发阶段，[SVNC 规范](../docs/protocol.md) 为 v0.1 �
 | **视频编码** | Windows 和 Linux 支持 H.264，优先使用硬件编码，失败时回退软件编码；文字办公可切换清晰模式。 |
 | **远端声音** | Windows 服务端可将默认播放设备的系统声音推送到 Viewer。 |
 
-Linux 当前仅支持 X11，Wayland 会话会被拒绝。Windows 共享物理控制台桌面。多个连接访问同一个桌面。两个平台均不支持选择显示器，Windows 还不支持旋转屏；Linux 暂不支持音频。
+Linux 支持 X11 与 Wayland（Hyprland/wlroots 原生协议以及 GNOME/KDE Plasma 6 的 xdg-desktop-portal + PipeWire）。Windows 共享物理控制台桌面。多个连接访问同一个桌面。两个平台均不支持选择显示器，Windows 还不支持旋转屏；Linux 暂不支持音频。
 
 ## 应用场景
 

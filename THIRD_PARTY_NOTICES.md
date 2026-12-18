@@ -17,7 +17,7 @@ The project uses these third-party components:
 | MyGo | MIT. |
 | ssh_config | MIT; parses SSH host aliases and jump-host configuration without executing OpenSSH. |
 | Go dependencies | Their upstream license and copyright notices are included in the vendored corresponding sources shipped with the release. |
-| Linux system libraries | X11 and optional FFmpeg components retain the licenses supplied by the target distribution. |
+| Linux system libraries | X11, Wayland, xkbcommon, PipeWire, libsystemd, and optional FFmpeg components retain the licenses supplied by the target distribution; vendored Wayland protocol XMLs in `desktop/linux/protocols/` retain their MIT notices. |
 | Microsoft Visual C++ Redistributable | Microsoft software license terms; bundled unmodified as a Windows installation prerequisite. |
 
 Release archives include matching JumpVNC source and build scripts under

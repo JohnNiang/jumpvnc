@@ -1,6 +1,7 @@
 [Unit]
-Description=JumpVNC Server gateway for the current X11 desktop
+Description=JumpVNC Server gateway for the current Linux desktop
 PartOf=graphical-session.target
+After=graphical-session.target xdg-desktop-portal.service pipewire.service
 
 [Service]
 ExecStart=/opt/jumpvnc/bin/jumpvnc-server -config /var/lib/jumpvnc/%u/config.yaml

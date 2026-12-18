@@ -180,7 +180,7 @@ func command(ctx context.Context, cfg config.VNC) (*exec.Cmd, error) {
 		return cmd, nil
 	case "libvncserver":
 		if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
-			return nil, errors.New("the LibVNCServer desktop backend requires Windows or Linux X11")
+			return nil, errors.New("the LibVNCServer desktop backend requires Windows or Linux")
 		}
 		if err := checkDesktopPassword(cfg.PasswordFile); err != nil {
 			return nil, err

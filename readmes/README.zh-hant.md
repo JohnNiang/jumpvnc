@@ -39,7 +39,7 @@ JumpVNC 仍在早期開發階段，[SVNC 規範](../docs/protocol.md) 為 v0.1 �
 | **視訊編碼** | Windows 和 Linux 支援 H.264，優先使用硬體編碼，失敗時回退軟體編碼；文書辦公可切換清晰模式。 |
 | **遠端聲音** | Windows 伺服器可將預設播放裝置的系統聲音傳送到 Viewer。 |
 
-Linux 目前僅支援 X11，Wayland 工作階段會被拒絕。Windows 共用實體主控台桌面。多個連線存取同一個桌面。兩個平台均不支援選擇螢幕，Windows 另不支援旋轉螢幕；Linux 暫不支援音訊。
+Linux 支援 X11 與 Wayland（Hyprland/wlroots 原生協定以及 GNOME/KDE Plasma 6 的 xdg-desktop-portal + PipeWire）。Windows 共用實體主控台桌面。多個連線存取同一個桌面。兩個平台均不支援選擇螢幕，Windows 另不支援旋轉螢幕；Linux 暫不支援音訊。
 
 ## 應用場景
 

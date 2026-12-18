@@ -12,7 +12,7 @@
 
 ## 系统要求
 
-当前官方服务端包基于 Debian 13 构建，提供 amd64 和 arm64。需要 systemd 用户服务和 X11；不支持 Wayland。缺少运行库时，安装脚本会在 Debian 13 上通过 apt 自动安装。其他发行版需要提供兼容的 glibc、FFmpeg 及 X11 运行库，脚本会在不兼容时停止，避免安装无法运行的程序。
+当前官方服务端包基于 Debian 13 构建，提供 amd64 和 arm64。需要 systemd 用户服务，支持 X11 与 Wayland（Hyprland / wlroots 原生协议及 GNOME / KDE Plasma 6 的 Portal + PipeWire；Portal 首次共享需在桌面确认授权）。缺少运行库时，安装脚本会在 Debian 13 上通过 apt 自动安装。其他发行版需要提供兼容的 glibc、FFmpeg 及图形运行库，脚本会在不兼容时停止，避免安装无法运行的程序。
 
 需要按访问来源放行 TCP `5922` 的防火墙与安全组。后端 VNC 仅监听回环地址，不需要开放 `5900`。
 
