@@ -7,11 +7,17 @@ if [[ -f $config_home/systemd/user/sshvnc.service ]] && grep -q 'JumpVNC' "$conf
     systemctl --user disable --now sshvnc.service
 fi
 systemctl --user daemon-reload
-for var in DISPLAY XAUTHORITY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
+for var in DISPLAY XAUTHORITY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP; do
     if [[ -n ${!var:-} ]]; then
         systemctl --user import-environment "$var"
     else
         systemctl --user unset-environment "$var"
+    fi
+done
+# Never unset session runtime/D-Bus vars owned by systemd/PAM; only import if present.
+for var in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
+    if [[ -n ${!var:-} ]]; then
+        systemctl --user import-environment "$var"
     fi
 done
 systemctl --user restart jumpvnc.service

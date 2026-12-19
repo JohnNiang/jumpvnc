@@ -2,6 +2,7 @@
 // Native Wayland desktop adapter using ext-image-copy-capture-v1,
 // zwp-virtual-keyboard-v1, zwlr-virtual-pointer-v1 and ext-data-control-v1.
 #include "backend.h"
+#include "wayland_helpers.h"
 
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
@@ -30,8 +31,6 @@
 namespace {
 
 constexpr const char *kClipboardSentinelMime = "application/x-jumpvnc-internal";
-constexpr uint32_t kMaxDimension = 16384;
-constexpr size_t kMaxPixels = 64 * 1024 * 1024;
 
 struct Rect {
     int x = 0, y = 0, w = 0, h = 0;
@@ -62,8 +61,8 @@ struct ShmBuffer {
 
     bool allocate(wl_shm *shm, uint32_t w, uint32_t h, uint32_t fmt) {
         destroy();
-        if (!shm || !w || !h || w > kMaxDimension || h > kMaxDimension ||
-            static_cast<size_t>(w) * h > kMaxPixels) {
+        if (!shm || !w || !h || w > kSvncMaxDimension || h > kSvncMaxDimension ||
+            static_cast<size_t>(w) * h > kSvncMaxPixels) {
             return false;
         }
         uint32_t st = w * 4;
@@ -140,43 +139,6 @@ bool isRedBlueSwapped(uint32_t fmt) {
     return fmt == WL_SHM_FORMAT_XBGR8888 || fmt == WL_SHM_FORMAT_ABGR8888;
 }
 
-void copyRowToBGRX(char *dst, const char *src, int pixelsCount, bool swapRB) {
-    if (!swapRB) {
-        memcpy(dst, src, static_cast<size_t>(pixelsCount) * 4);
-        return;
-    }
-    for (int i = 0; i < pixelsCount; ++i) {
-        dst[i * 4 + 0] = src[i * 4 + 2];
-        dst[i * 4 + 1] = src[i * 4 + 1];
-        dst[i * 4 + 2] = src[i * 4 + 0];
-        dst[i * 4 + 3] = 0;
-    }
-}
-
-void writeAllNonBlocking(int fd, const std::string &data) {
-    const char *ptr = data.data();
-    size_t remaining = data.size();
-    uint64_t deadline = svncMonotonicMillis() + 2000;
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    while (remaining > 0) {
-        ssize_t written = write(fd, ptr, remaining);
-        if (written > 0) {
-            ptr += written;
-            remaining -= static_cast<size_t>(written);
-        } else if (written < 0 && errno == EINTR) {
-            continue;
-        } else if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            uint64_t now = svncMonotonicMillis();
-            if (now >= deadline) break;
-            struct pollfd pfd{fd, POLLOUT, 0};
-            if (poll(&pfd, 1, static_cast<int>(deadline - now)) <= 0) break;
-        } else {
-            break;
-        }
-    }
-}
-
 struct KeyMapping {
     xkb_keycode_t keycode = 0;
     xkb_level_index_t level = 0;
@@ -184,6 +146,8 @@ struct KeyMapping {
 
 class WaylandBackend final : public DesktopBackend {
 public:
+    ~WaylandBackend() override { shutdown(); }
+
     const char *desktopName() const override {
         return "JumpVNC Server / LibVNCServer / Linux Wayland";
     }
@@ -234,28 +198,25 @@ public:
             shutdown();
             return false;
         }
-        // Pump until initial constraints arrive and first frame completes.
         if (!waitForInitialFrame(5000)) {
             error = "Timed out waiting for initial Wayland capture frame.";
             shutdown();
             return false;
         }
-        width = static_cast<int>(frameBuf_.width);
-        height = static_cast<int>(frameBuf_.height);
+        svncTransformedDimensions(frameBuf_.width, frameBuf_.height, frameTransform_, width, height);
         return true;
     }
 
     void populateInitialFrame(std::vector<char> &pixels) override {
         if (!frameBuf_.data || !frameBuf_.width || !frameBuf_.height) return;
-        const size_t expected = static_cast<size_t>(frameBuf_.width) * frameBuf_.height * 4;
+        int outW = 0, outH = 0;
+        svncTransformedDimensions(frameBuf_.width, frameBuf_.height, frameTransform_, outW, outH);
+        const size_t expected = static_cast<size_t>(outW) * outH * 4;
         if (pixels.size() != expected) return;
-        const bool swapRB = isRedBlueSwapped(frameBuf_.format);
-        const char *src = static_cast<const char *>(frameBuf_.data);
-        for (uint32_t y = 0; y < frameBuf_.height; ++y) {
-            copyRowToBGRX(pixels.data() + static_cast<size_t>(y) * frameBuf_.width * 4,
-                          src + static_cast<size_t>(y) * frameBuf_.stride,
-                          static_cast<int>(frameBuf_.width), swapRB);
-        }
+        svncUntransformToBGRX(pixels.data(), outW, outH,
+                              static_cast<const uint8_t *>(frameBuf_.data),
+                              frameBuf_.width, frameBuf_.height, frameBuf_.stride,
+                              frameTransform_, isRedBlueSwapped(frameBuf_.format));
         frameReady_ = false;
         frameDamages_.clear();
     }
@@ -320,7 +281,8 @@ public:
     }
 
     bool capture(rfbScreenInfoPtr screen, std::vector<char> &pixels) override {
-        if (captureStopped_) {
+        if (captureStopped_ || needFallbackPaintCursors_) {
+            needFallbackPaintCursors_ = false;
             destroyCaptureSession();
             if (!outputs_.empty()) {
                 startCaptureOnOutput(outputs_.front());
@@ -331,7 +293,7 @@ public:
             submitCaptureFrame();
         }
         applyReadyFrame(screen, pixels);
-        return !captureStopped_;
+        return captureReady_ && !captureStopped_;
     }
 
     void pollCursor(rfbScreenInfoPtr screen) override {
@@ -345,33 +307,34 @@ public:
         if (!cl->clientData) return;
         auto &state = *static_cast<ClientInput *>(cl->clientData);
         const uint32_t ts = static_cast<uint32_t>(svncMonotonicMillis());
-        if (virtualKeyboard_ && xkbState_) {
-            bool modsChanged = false;
-            for (auto entry : state.keys) {
-                xkb_keycode_t kc = static_cast<xkb_keycode_t>(entry.second);
-                if (keyOwners_[kc] && --keyOwners_[kc] == 0) {
-                    if (kc >= 8) {
-                        zwp_virtual_keyboard_v1_key(virtualKeyboard_, ts, kc - 8, WL_KEYBOARD_KEY_STATE_RELEASED);
-                    }
+        bool modsChanged = false;
+        for (auto entry : state.keys) {
+            xkb_keycode_t kc = static_cast<xkb_keycode_t>(entry.second);
+            if (keyOwners_[kc] && --keyOwners_[kc] == 0) {
+                if (virtualKeyboard_ && kc >= 8) {
+                    zwp_virtual_keyboard_v1_key(virtualKeyboard_, ts, kc - 8, WL_KEYBOARD_KEY_STATE_RELEASED);
+                }
+                if (xkbState_ && isModifierKeysym(entry.first)) {
                     xkb_state_update_key(xkbState_, kc, XKB_KEY_UP);
                     modsChanged = true;
-                    keyOwners_.erase(kc);
                 }
+                keyOwners_.erase(kc);
             }
-            if (modsChanged) sendModifiers();
         }
+        if (modsChanged) sendModifiers();
         state.keys.clear();
-        if (virtualPointer_) {
-            bool pointerChanged = false;
-            for (unsigned b = 0; b < 3; ++b) {
-                if ((state.buttons & (1u << b)) && buttonOwners_[b] && --buttonOwners_[b] == 0) {
+
+        bool pointerChanged = false;
+        for (unsigned b = 0; b < 3; ++b) {
+            if ((state.buttons & (1u << b)) && buttonOwners_[b] && --buttonOwners_[b] == 0) {
+                if (virtualPointer_) {
                     zwlr_virtual_pointer_v1_button(virtualPointer_, ts, buttonCode(b),
                                                    WL_POINTER_BUTTON_STATE_RELEASED);
                     pointerChanged = true;
                 }
             }
-            if (pointerChanged) zwlr_virtual_pointer_v1_frame(virtualPointer_);
         }
+        if (pointerChanged && virtualPointer_) zwlr_virtual_pointer_v1_frame(virtualPointer_);
         state.buttons = 0;
         if (display_) wl_display_flush(display_);
     }
@@ -383,14 +346,29 @@ public:
         auto held = state.keys.find(sym);
 
         if (!down) {
+            // If Shift was released before the letter key, the release keysym may differ
+            // in case/level from the press keysym (e.g. 'A' down, Shift up, 'a' up).
+            // Match by physical keycode as a fallback so keys never get stuck repeating.
+            if (held == state.keys.end()) {
+                auto mapIt = keysymMap_.find(sym);
+                if (mapIt != keysymMap_.end()) {
+                    for (auto it = state.keys.begin(); it != state.keys.end(); ++it) {
+                        if (it->second == mapIt->second.keycode) {
+                            held = it;
+                            break;
+                        }
+                    }
+                }
+            }
             if (held != state.keys.end()) {
+                rfbKeySym pressedSym = held->first;
                 xkb_keycode_t kc = static_cast<xkb_keycode_t>(held->second);
                 state.keys.erase(held);
                 if (keyOwners_[kc] && --keyOwners_[kc] == 0) {
                     if (kc >= 8) {
                         zwp_virtual_keyboard_v1_key(virtualKeyboard_, ts, kc - 8, WL_KEYBOARD_KEY_STATE_RELEASED);
                     }
-                    if (isModifierKeysym(sym)) {
+                    if (isModifierKeysym(pressedSym)) {
                         xkb_state_update_key(xkbState_, kc, XKB_KEY_UP);
                         sendModifiers();
                     }
@@ -407,8 +385,18 @@ public:
                 auto it = keysymMap_.find(sym);
                 if (it == keysymMap_.end() || it->second.keycode < 8) return;
                 mapping = it->second;
-                state.keys[sym] = mapping.keycode;
-                ++keyOwners_[mapping.keycode];
+                // Avoid double-counting if this client already holds the same physical keycode under another level.
+                bool alreadyHeldKeycode = false;
+                for (const auto &entry : state.keys) {
+                    if (entry.second == mapping.keycode) {
+                        alreadyHeldKeycode = true;
+                        break;
+                    }
+                }
+                if (!alreadyHeldKeycode) {
+                    state.keys[sym] = mapping.keycode;
+                    ++keyOwners_[mapping.keycode];
+                }
             }
 
             const bool isMod = isModifierKeysym(sym);
@@ -552,15 +540,17 @@ private:
         }
     }
 
-    static bool isKeypadKeysym(xkb_keysym_t sym) {
-        return sym >= XKB_KEY_KP_Space && sym <= XKB_KEY_KP_9;
-    }
-
     void initVirtualKeyboard() {
         xkbContext_ = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-        if (!xkbContext_) return;
+        if (!xkbContext_) {
+            fprintf(stderr, "wayland.keyboard: xkb_context_new failed\n");
+            return;
+        }
         xkbKeymap_ = xkb_keymap_new_from_names(xkbContext_, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);
-        if (!xkbKeymap_) return;
+        if (!xkbKeymap_) {
+            fprintf(stderr, "wayland.keyboard: xkb_keymap_new_from_names failed\n");
+            return;
+        }
         xkbState_ = xkb_state_new(xkbKeymap_);
         if (!xkbState_) return;
 
@@ -577,11 +567,14 @@ private:
             size_t total = 0;
             while (total < keymapSize) {
                 ssize_t n = write(fd, keymapStr + total, keymapSize - total);
-                if (n <= 0) {
+                if (n > 0) {
+                    total += static_cast<size_t>(n);
+                } else if (n < 0 && errno == EINTR) {
+                    continue;
+                } else {
                     writtenOk = false;
                     break;
                 }
-                total += static_cast<size_t>(n);
             }
         }
         free(keymapStr);
@@ -612,11 +605,8 @@ private:
                 xkb_keysym_t sym = syms[0];
                 if (sym == XKB_KEY_NoSymbol) continue;
                 if (sym == XKB_KEY_Shift_L && !shiftLeftKeycode_) shiftLeftKeycode_ = kc;
-                auto it = keysymMap_.find(sym);
-                if (it == keysymMap_.end()) {
+                if (keysymMap_.find(sym) == keysymMap_.end()) {
                     keysymMap_[sym] = KeyMapping{kc, level};
-                } else if (level == 0 && it->second.level > 0 && !isKeypadKeysym(sym)) {
-                    it->second = KeyMapping{kc, level};
                 }
             }
         }
@@ -727,14 +717,39 @@ private:
         }
     }
 
+    void destroyCursorCaptureSession() {
+        if (cursorFrame_) {
+            ext_image_copy_capture_frame_v1_destroy(cursorFrame_);
+            cursorFrame_ = nullptr;
+        }
+        cursorFrameInFlight_ = false;
+        cursorFrameReady_ = false;
+        cursorConstraintsReady_ = false;
+        cursorPendingWidth_ = cursorPendingHeight_ = 0;
+        cursorTargetWidth_ = cursorTargetHeight_ = cursorTargetFormat_ = 0;
+        cursorNeedRealloc_ = true;
+        cursorBufferHasFullCopy_ = false;
+        cursorPendingFormats_.clear();
+        cursorBuf_.destroy();
+        if (cursorCaptureSession_) {
+            ext_image_copy_capture_session_v1_destroy(cursorCaptureSession_);
+            cursorCaptureSession_ = nullptr;
+        }
+        if (cursorSession_) {
+            ext_image_copy_capture_cursor_session_v1_destroy(cursorSession_);
+            cursorSession_ = nullptr;
+        }
+    }
+
     bool startCaptureOnOutput(const OutputInfo &out) {
         destroyCaptureSession();
         activeOutputName_ = out.name;
         captureSource_ = ext_output_image_capture_source_manager_v1_create_source(captureSourceMgr_, out.output);
         if (!captureSource_) return false;
 
-        // Try separate cursor capture if pointer capability is present; otherwise paint cursor into frames.
-        bool separateCursor = (pointer_ != nullptr);
+        // Try separate cursor capture if pointer capability is present and supported;
+        // otherwise paint cursors directly onto captured frames.
+        bool separateCursor = (pointer_ != nullptr) && !cursorSessionUnsupported_;
         uint32_t options = separateCursor
             ? 0u
             : static_cast<uint32_t>(EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
@@ -776,23 +791,7 @@ private:
     }
 
     void destroyCaptureSession() {
-        if (cursorFrame_) {
-            ext_image_copy_capture_frame_v1_destroy(cursorFrame_);
-            cursorFrame_ = nullptr;
-        }
-        cursorFrameInFlight_ = false;
-        cursorFrameReady_ = false;
-        cursorConstraintsReady_ = false;
-        cursorPendingFormats_.clear();
-        cursorBuf_.destroy();
-        if (cursorCaptureSession_) {
-            ext_image_copy_capture_session_v1_destroy(cursorCaptureSession_);
-            cursorCaptureSession_ = nullptr;
-        }
-        if (cursorSession_) {
-            ext_image_copy_capture_cursor_session_v1_destroy(cursorSession_);
-            cursorSession_ = nullptr;
-        }
+        destroyCursorCaptureSession();
 
         if (captureFrame_) {
             ext_image_copy_capture_frame_v1_destroy(captureFrame_);
@@ -804,6 +803,9 @@ private:
         captureStopped_ = false;
         bufferHasFullCopy_ = false;
         needReallocBuffer_ = true;
+        pendingWidth_ = pendingHeight_ = 0;
+        targetWidth_ = targetHeight_ = targetShmFormat_ = 0;
+        frameTransform_ = kSvncTransformNormal;
         pendingFormats_.clear();
         frameDamages_.clear();
         frameBuf_.destroy();
@@ -926,19 +928,18 @@ private:
 
     void applyReadyFrame(rfbScreenInfoPtr screen, std::vector<char> &pixels) {
         if (!frameReady_ || !frameBuf_.data || !frameBuf_.width || !frameBuf_.height) return;
-        const int w = static_cast<int>(frameBuf_.width);
-        const int h = static_cast<int>(frameBuf_.height);
-        bool resized = (w != screen->width || h != screen->height);
+        int w = 0, h = 0;
+        svncTransformedDimensions(frameBuf_.width, frameBuf_.height, frameTransform_, w, h);
+        const bool resized = (w != screen->width || h != screen->height);
         if (resized) {
             svncResizeFramebuffer(screen, pixels, w, h);
         }
         const bool swapRB = isRedBlueSwapped(frameBuf_.format);
-        const char *src = static_cast<const char *>(frameBuf_.data);
-        if (resized || frameDamages_.empty()) {
-            for (int y = 0; y < h; ++y) {
-                copyRowToBGRX(pixels.data() + static_cast<size_t>(y) * w * 4,
-                              src + static_cast<size_t>(y) * frameBuf_.stride, w, swapRB);
-            }
+        const uint8_t *src = static_cast<const uint8_t *>(frameBuf_.data);
+        if (frameTransform_ != kSvncTransformNormal || resized || frameDamages_.empty()) {
+            svncUntransformToBGRX(pixels.data(), w, h, src,
+                                  frameBuf_.width, frameBuf_.height, frameBuf_.stride,
+                                  frameTransform_, swapRB);
             rfbMarkRectAsModified(screen, 0, 0, w, h);
         } else {
             for (const Rect &r : frameDamages_) {
@@ -948,9 +949,9 @@ private:
                 int y2 = std::clamp(r.y + r.h, 0, h);
                 if (x2 <= x1 || y2 <= y1) continue;
                 for (int y = y1; y < y2; ++y) {
-                    copyRowToBGRX(pixels.data() + (static_cast<size_t>(y) * w + x1) * 4,
-                                  src + static_cast<size_t>(y) * frameBuf_.stride + static_cast<size_t>(x1) * 4,
-                                  x2 - x1, swapRB);
+                    svncCopyRowToBGRX(pixels.data() + (static_cast<size_t>(y) * w + x1) * 4,
+                                      src + static_cast<size_t>(y) * frameBuf_.stride + static_cast<size_t>(x1) * 4,
+                                      x2 - x1, swapRB);
                 }
                 rfbMarkRectAsModified(screen, x1, y1, x2, y2);
             }
@@ -962,56 +963,17 @@ private:
     void applyCursorUpdates(rfbScreenInfoPtr screen) {
         if (cursorPosDirty_) {
             cursorPosDirty_ = false;
-            int x = std::clamp(cursorX_, 0, screen->width - 1);
-            int y = std::clamp(cursorY_, 0, screen->height - 1);
-            if (screen->cursorX != x || screen->cursorY != y) {
-                screen->cursorX = x;
-                screen->cursorY = y;
-                auto it = rfbGetClientIterator(screen);
-                while (auto cl = rfbClientIteratorNext(it)) cl->cursorWasMoved = TRUE;
-                rfbReleaseClientIterator(it);
-            }
+            svncUpdateCursorPosition(screen, cursorX_, cursorY_);
         }
         if (cursorFrameReady_ && cursorBuf_.data && cursorBuf_.width && cursorBuf_.height &&
             cursorBuf_.width <= 256 && cursorBuf_.height <= 256) {
             cursorFrameReady_ = false;
-            const uint32_t w = cursorBuf_.width;
-            const uint32_t h = cursorBuf_.height;
-            const size_t count = static_cast<size_t>(w) * h;
             const bool swapRB = isRedBlueSwapped(cursorBuf_.format);
             const bool hasAlpha = (cursorBuf_.format == WL_SHM_FORMAT_ARGB8888 ||
                                    cursorBuf_.format == WL_SHM_FORMAT_ABGR8888);
-            const uint8_t *src = static_cast<const uint8_t *>(cursorBuf_.data);
-            std::vector<char> source(count, ' '), mask(count, ' ');
-            for (size_t i = 0; i < count; ++i) {
-                uint8_t a = hasAlpha ? src[i * 4 + 3] : 255;
-                if (a) mask[i] = 'x';
-            }
-            auto shape = rfbMakeXCursor(static_cast<int>(w), static_cast<int>(h), source.data(), mask.data());
-            if (shape) {
-                shape->richSource = static_cast<unsigned char *>(malloc(count * 4));
-                if (shape->richSource) {
-                    for (size_t i = 0; i < count; ++i) {
-                        uint8_t b = swapRB ? src[i * 4 + 2] : src[i * 4 + 0];
-                        uint8_t g = src[i * 4 + 1];
-                        uint8_t r = swapRB ? src[i * 4 + 0] : src[i * 4 + 2];
-                        uint8_t a = hasAlpha ? src[i * 4 + 3] : 255;
-                        auto unpremul = [&](uint8_t v) -> unsigned char {
-                            return a ? static_cast<unsigned char>(std::min<unsigned>(255u, v * 255u / a)) : 0;
-                        };
-                        shape->richSource[i * 4 + 0] = unpremul(b);
-                        shape->richSource[i * 4 + 1] = unpremul(g);
-                        shape->richSource[i * 4 + 2] = unpremul(r);
-                        shape->richSource[i * 4 + 3] = 0;
-                    }
-                    shape->cleanupRichSource = TRUE;
-                    shape->xhot = static_cast<unsigned short>(std::clamp(cursorHotX_, 0, static_cast<int>(w - 1)));
-                    shape->yhot = static_cast<unsigned short>(std::clamp(cursorHotY_, 0, static_cast<int>(h - 1)));
-                    rfbSetCursor(screen, shape);
-                } else {
-                    rfbFreeCursor(shape);
-                }
-            }
+            svncSetCursorFromBytes(screen, static_cast<const uint8_t *>(cursorBuf_.data),
+                                   cursorBuf_.width, cursorBuf_.height,
+                                   cursorHotX_, cursorHotY_, swapRB, hasAlpha);
         }
     }
 
@@ -1070,6 +1032,7 @@ private:
             self->pointer_ = wl_seat_get_pointer(seat);
             wl_pointer_add_listener(self->pointer_, &pointerListener(), self);
         } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && self->pointer_) {
+            self->destroyCursorCaptureSession();
             wl_pointer_destroy(self->pointer_);
             self->pointer_ = nullptr;
         }
@@ -1096,7 +1059,7 @@ private:
     }
     static void onCaptureShmFormat(void *data, ext_image_copy_capture_session_v1 *, uint32_t fmt) {
         auto *self = static_cast<WaylandBackend *>(data);
-        self->pendingFormats_.push_back(fmt);
+        if (self->pendingFormats_.size() < 64) self->pendingFormats_.push_back(fmt);
     }
     static void onCaptureDmabufDevice(void *, ext_image_copy_capture_session_v1 *, wl_array *) {}
     static void onCaptureDmabufFormat(void *, ext_image_copy_capture_session_v1 *, uint32_t, wl_array *) {}
@@ -1124,7 +1087,9 @@ private:
     }
 
     // Main capture frame listener
-    static void onFrameTransform(void *, ext_image_copy_capture_frame_v1 *, uint32_t) {}
+    static void onFrameTransform(void *data, ext_image_copy_capture_frame_v1 *, uint32_t transform) {
+        static_cast<WaylandBackend *>(data)->frameTransform_ = transform;
+    }
     static void onFrameDamage(void *data, ext_image_copy_capture_frame_v1 *,
                               int32_t x, int32_t y, int32_t w, int32_t h) {
         auto *self = static_cast<WaylandBackend *>(data);
@@ -1178,7 +1143,8 @@ private:
         self->cursorPendingHeight_ = h;
     }
     static void onCursorShmFormat(void *data, ext_image_copy_capture_session_v1 *, uint32_t fmt) {
-        static_cast<WaylandBackend *>(data)->cursorPendingFormats_.push_back(fmt);
+        auto *self = static_cast<WaylandBackend *>(data);
+        if (self->cursorPendingFormats_.size() < 64) self->cursorPendingFormats_.push_back(fmt);
     }
     static void onCursorDone(void *data, ext_image_copy_capture_session_v1 *) {
         auto *self = static_cast<WaylandBackend *>(data);
@@ -1200,9 +1166,15 @@ private:
     static void onCursorStopped(void *data, ext_image_copy_capture_session_v1 *) {
         auto *self = static_cast<WaylandBackend *>(data);
         self->cursorConstraintsReady_ = false;
+        if (!self->captureStopped_ && !self->cursorSessionUnsupported_) {
+            fprintf(stderr, "wayland.cursor: cursor capture stopped; falling back to composited cursor\n");
+            self->cursorSessionUnsupported_ = true;
+            self->needFallbackPaintCursors_ = true;
+        }
     }
 
     // Cursor capture frame listener
+    static void onCursorFrameTransform(void *, ext_image_copy_capture_frame_v1 *, uint32_t) {}
     static void onCursorFrameDamage(void *, ext_image_copy_capture_frame_v1 *, int32_t, int32_t, int32_t, int32_t) {}
     static void onCursorFrameReady(void *data, ext_image_copy_capture_frame_v1 *frame) {
         auto *self = static_cast<WaylandBackend *>(data);
@@ -1233,7 +1205,7 @@ private:
     }
     static void onOfferMime(void *data, ext_data_control_offer_v1 *, const char *mime) {
         auto *info = static_cast<OfferInfo *>(data);
-        if (mime) info->mimes.emplace_back(mime);
+        if (mime && info->mimes.size() < 128) info->mimes.emplace_back(mime);
     }
     static void onSelection(void *data, ext_data_control_device_v1 *, ext_data_control_offer_v1 *offer) {
         auto *self = static_cast<WaylandBackend *>(data);
@@ -1293,7 +1265,7 @@ private:
     }
     static void onDataSourceSend(void *data, ext_data_control_source_v1 *, const char *, int32_t fd) {
         auto *holder = static_cast<ClipboardSourceHolder *>(data);
-        writeAllNonBlocking(fd, holder->text);
+        svncWriteAllNonBlocking(fd, holder->text, svncMonotonicMillis, 200);
         close(fd);
     }
     static void onDataSourceCancelled(void *data, ext_data_control_source_v1 *source) {
@@ -1357,7 +1329,7 @@ private:
         onCursorStopped,
     };
     static constexpr ext_image_copy_capture_frame_v1_listener kCursorFrameListener = {
-        onFrameTransform,
+        onCursorFrameTransform,
         onCursorFrameDamage,
         onFramePresentationTime,
         onCursorFrameReady,
@@ -1400,6 +1372,7 @@ private:
     uint32_t pendingWidth_ = 0, pendingHeight_ = 0;
     std::vector<uint32_t> pendingFormats_;
     uint32_t targetWidth_ = 0, targetHeight_ = 0, targetShmFormat_ = 0;
+    uint32_t frameTransform_ = kSvncTransformNormal;
     bool captureReady_ = false;
     bool captureStopped_ = false;
     bool needReallocBuffer_ = true;
@@ -1423,6 +1396,8 @@ private:
     bool cursorFrameReady_ = false;
     bool cursorInside_ = true;
     bool cursorPosDirty_ = false;
+    bool cursorSessionUnsupported_ = false;
+    bool needFallbackPaintCursors_ = false;
     int cursorX_ = 0, cursorY_ = 0;
     int cursorPendingHotX_ = 0, cursorPendingHotY_ = 0;
     int cursorHotX_ = 0, cursorHotY_ = 0;

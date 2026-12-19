@@ -140,7 +140,9 @@ static std::string parentDir(const std::string &path) {
 
 static const char *displayKind = "x11";
 
-static std::unique_ptr<DesktopBackend> selectBackend(bool isWayland, const std::string &stateDir) {
+static std::unique_ptr<DesktopBackend> selectBackend(bool isWayland, const std::string &stateDir, std::string &error) {
+    (void)stateDir;
+    (void)error;
     if (!isWayland) {
         displayKind = "x11";
         return createX11Backend();
@@ -148,24 +150,45 @@ static std::unique_ptr<DesktopBackend> selectBackend(bool isWayland, const std::
     const char *overrideMode = getenv("SVNC_WAYLAND_BACKEND");
     bool forcePortal = overrideMode && !strcmp(overrideMode, "portal");
     bool forceDirect = overrideMode && (!strcmp(overrideMode, "wlr") || !strcmp(overrideMode, "direct"));
+    if (overrideMode && *overrideMode && !forcePortal && !forceDirect && strcmp(overrideMode, "auto") != 0) {
+        fprintf(stderr, "wayland.backend: ignoring unknown SVNC_WAYLAND_BACKEND=%s\n", overrideMode);
+    }
+
+    if (forceDirect) {
+#ifdef SVNC_HAVE_WAYLAND
+        displayKind = "wayland";
+        return createWaylandBackend();
+#else
+        error = "SVNC_WAYLAND_BACKEND=direct requested, but this build was compiled without native Wayland support.";
+        return nullptr;
+#endif
+    }
+    if (forcePortal) {
+#ifdef SVNC_HAVE_PORTAL
+        displayKind = "wayland-portal";
+        return createPortalBackend(stateDir);
+#else
+        error = "SVNC_WAYLAND_BACKEND=portal requested, but this build was compiled without Portal/PipeWire support.";
+        return nullptr;
+#endif
+    }
 
 #ifdef SVNC_HAVE_WAYLAND
-    if (!forcePortal && (forceDirect || waylandSupportsDirectCapture(viewOnly))) {
+    if (waylandSupportsDirectCapture(viewOnly)) {
         displayKind = "wayland";
         return createWaylandBackend();
     }
 #endif
 #ifdef SVNC_HAVE_PORTAL
-    if (!forceDirect) {
-        displayKind = "wayland-portal";
-        return createPortalBackend(stateDir);
-    }
+    displayKind = "wayland-portal";
+    return createPortalBackend(stateDir);
 #endif
 #ifdef SVNC_HAVE_WAYLAND
     displayKind = "wayland";
     return createWaylandBackend();
 #else
     (void)stateDir;
+    error = "This build does not include Wayland support.";
     return nullptr;
 #endif
 }
@@ -195,10 +218,12 @@ int main(int argc, char **argv) {
     }
 
     const char *session = getenv("XDG_SESSION_TYPE");
-    const bool isWayland = (session && !strcmp(session, "wayland")) || getenv("WAYLAND_DISPLAY") != nullptr;
-    backend = selectBackend(isWayland, parentDir(opts.passwordFile));
+    const char *waylandDisplay = getenv("WAYLAND_DISPLAY");
+    const bool isWayland = (session && !strcmp(session, "wayland")) || (waylandDisplay && *waylandDisplay);
+    std::string selectError;
+    backend = selectBackend(isWayland, parentDir(opts.passwordFile), selectError);
     if (!backend) {
-        fprintf(stderr, "This build does not include Wayland support.\n");
+        fprintf(stderr, "%s\n", selectError.empty() ? "This build does not include Wayland support." : selectError.c_str());
         return 2;
     }
 
@@ -264,7 +289,8 @@ int main(int argc, char **argv) {
         width, height, opts.port, static_cast<int>(viewOnly));
 
     uint64_t nextCapture = 0, nextCursor = 0;
-    bool captureReady = true;
+    bool captureReady = backend->isAvailable();
+    desktopAvailable = captureReady;
     while (running && rfbIsActive(screen)) {
         if (!backend->processEvents(screen, pixels)) {
             fprintf(stderr, "Display server connection lost.\n");
@@ -287,6 +313,8 @@ int main(int argc, char **argv) {
                 std::fill(pixels.begin(), pixels.end(), 0);
                 rfbMarkRectAsModified(screen, 0, 0, screen->width, screen->height);
                 fprintf(stderr, "%s\n", backend->unavailableMessage());
+            } else if (available && !captureReady) {
+                fprintf(stderr, "capture.recovered: desktop capture active\n");
             }
             captureReady = available;
             desktopAvailable = available;

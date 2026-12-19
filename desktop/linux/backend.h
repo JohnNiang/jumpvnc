@@ -2,9 +2,11 @@
 #pragma once
 
 #include <rfb/rfb.h>
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <string>
@@ -96,7 +98,7 @@ inline void svncApplyServerFormat(rfbScreenInfoPtr screen) {
 }
 
 inline void svncResizeFramebuffer(rfbScreenInfoPtr screen, std::vector<char> &pixels, int width, int height) {
-    if (width == screen->width && height == screen->height) return;
+    if (width <= 0 || height <= 0 || (width == screen->width && height == screen->height)) return;
     auto it = rfbGetClientIterator(screen);
     while (auto cl = rfbClientIteratorNext(it)) {
         if (!cl->useNewFBSize) rfbCloseClient(cl);
@@ -105,7 +107,59 @@ inline void svncResizeFramebuffer(rfbScreenInfoPtr screen, std::vector<char> &pi
     std::vector<char> resized(static_cast<size_t>(width) * height * 4);
     rfbNewFramebuffer(screen, resized.data(), width, height, 8, 3, 4);
     pixels.swap(resized);
+    screen->cursorX = std::clamp(screen->cursorX, 0, width - 1);
+    screen->cursorY = std::clamp(screen->cursorY, 0, height - 1);
     svncApplyServerFormat(screen);
+}
+
+inline void svncUpdateCursorPosition(rfbScreenInfoPtr screen, int rawX, int rawY) {
+    if (!screen || screen->width <= 0 || screen->height <= 0) return;
+    int x = std::clamp(rawX, 0, screen->width - 1);
+    int y = std::clamp(rawY, 0, screen->height - 1);
+    if (screen->cursorX != x || screen->cursorY != y) {
+        screen->cursorX = x;
+        screen->cursorY = y;
+        auto it = rfbGetClientIterator(screen);
+        while (auto cl = rfbClientIteratorNext(it)) cl->cursorWasMoved = TRUE;
+        rfbReleaseClientIterator(it);
+    }
+}
+
+inline bool svncSetCursorFromBytes(rfbScreenInfoPtr screen, const uint8_t *src,
+                                   uint32_t width, uint32_t height, int hotX, int hotY,
+                                   bool swapRB, bool hasAlpha) {
+    if (!screen || !src || !width || !height || width > 256 || height > 256) return false;
+    const size_t count = static_cast<size_t>(width) * height;
+    std::vector<char> source(count, ' '), mask(count, ' ');
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t a = hasAlpha ? src[i * 4 + 3] : 255;
+        if (a) mask[i] = 'x';
+    }
+    auto shape = rfbMakeXCursor(static_cast<int>(width), static_cast<int>(height), source.data(), mask.data());
+    if (!shape) return false;
+    shape->richSource = static_cast<unsigned char *>(malloc(count * 4));
+    if (!shape->richSource) {
+        rfbFreeCursor(shape);
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t b = swapRB ? src[i * 4 + 2] : src[i * 4 + 0];
+        uint8_t g = src[i * 4 + 1];
+        uint8_t r = swapRB ? src[i * 4 + 0] : src[i * 4 + 2];
+        uint8_t a = hasAlpha ? src[i * 4 + 3] : 255;
+        auto unpremul = [&](uint8_t v) -> unsigned char {
+            return a ? static_cast<unsigned char>(std::min<unsigned>(255u, v * 255u / a)) : 0;
+        };
+        shape->richSource[i * 4 + 0] = unpremul(b);
+        shape->richSource[i * 4 + 1] = unpremul(g);
+        shape->richSource[i * 4 + 2] = unpremul(r);
+        shape->richSource[i * 4 + 3] = 0;
+    }
+    shape->cleanupRichSource = TRUE;
+    shape->xhot = static_cast<unsigned short>(std::clamp(hotX, 0, static_cast<int>(width - 1)));
+    shape->yhot = static_cast<unsigned short>(std::clamp(hotY, 0, static_cast<int>(height - 1)));
+    rfbSetCursor(screen, shape);
+    return true;
 }
 
 inline void svncBroadcastClipboardIfReady(rfbScreenInfoPtr screen, const std::string &utf8Text, bool &dirty) {
@@ -136,6 +190,7 @@ public:
     virtual ~DesktopBackend() = default;
     virtual const char *desktopName() const = 0;
     virtual const char *unavailableMessage() const = 0;
+    virtual bool isAvailable() const { return true; }
     virtual bool init(bool viewOnly, int &width, int &height, std::string &error) = 0;
     virtual void populateInitialFrame(std::vector<char> &pixels) = 0;
     virtual void shutdown() = 0;

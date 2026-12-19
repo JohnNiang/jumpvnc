@@ -254,42 +254,21 @@ public:
     void pollCursor(rfbScreenInfoPtr screen) override {
         XFixesCursorImage *image = XFixesGetCursorImage(display_);
         if (!image) return;
-        int x = std::clamp(static_cast<int>(image->x), 0, screen->width - 1);
-        int y = std::clamp(static_cast<int>(image->y), 0, screen->height - 1);
-        if (screen->cursorX != x || screen->cursorY != y) {
-            screen->cursorX = x;
-            screen->cursorY = y;
-            auto it = rfbGetClientIterator(screen);
-            while (auto cl = rfbClientIteratorNext(it)) cl->cursorWasMoved = TRUE;
-            rfbReleaseClientIterator(it);
-        }
+        svncUpdateCursorPosition(screen, static_cast<int>(image->x), static_cast<int>(image->y));
         if (cursorSerial_ != image->cursor_serial && image->width && image->height &&
             image->width <= 256 && image->height <= 256) {
-            size_t count = static_cast<size_t>(image->width) * image->height;
-            std::vector<char> source(count, ' '), mask(count, ' ');
+            const size_t count = static_cast<size_t>(image->width) * image->height;
+            std::vector<uint8_t> bytes(count * 4);
             for (size_t i = 0; i < count; ++i) {
-                if ((image->pixels[i] >> 24) & 255) mask[i] = 'x';
+                unsigned long p = image->pixels[i];
+                bytes[i * 4 + 0] = static_cast<uint8_t>(p & 255);
+                bytes[i * 4 + 1] = static_cast<uint8_t>((p >> 8) & 255);
+                bytes[i * 4 + 2] = static_cast<uint8_t>((p >> 16) & 255);
+                bytes[i * 4 + 3] = static_cast<uint8_t>((p >> 24) & 255);
             }
-            auto shape = rfbMakeXCursor(image->width, image->height, source.data(), mask.data());
-            if (shape) {
-                shape->richSource = static_cast<unsigned char *>(malloc(count * 4));
-                if (shape->richSource) {
-                    for (size_t i = 0; i < count; ++i) {
-                        unsigned long p = image->pixels[i], alpha = (p >> 24) & 255;
-                        for (int c = 0; c < 3; ++c) {
-                            shape->richSource[i * 4 + c] = static_cast<unsigned char>(
-                                alpha ? std::min(255ul, ((p >> (8 * c)) & 255) * 255 / alpha) : 0);
-                        }
-                        shape->richSource[i * 4 + 3] = 0;
-                    }
-                    shape->cleanupRichSource = TRUE;
-                    shape->xhot = std::min(image->xhot, static_cast<unsigned short>(image->width - 1));
-                    shape->yhot = std::min(image->yhot, static_cast<unsigned short>(image->height - 1));
-                    rfbSetCursor(screen, shape);
-                    cursorSerial_ = image->cursor_serial;
-                } else {
-                    rfbFreeCursor(shape);
-                }
+            if (svncSetCursorFromBytes(screen, bytes.data(), image->width, image->height,
+                                       image->xhot, image->yhot, false, true)) {
+                cursorSerial_ = image->cursor_serial;
             }
         }
         XFree(image);

@@ -63,7 +63,8 @@ jobs:
           go build -trimpath -o bin/jumpvnc-server ./cmd/server
           sh desktop/linux/prepare-sources.sh
           cmake -S desktop/linux -B build/linux -DCMAKE_BUILD_TYPE=Release
-          cmake --build build/linux --target svnc-desktop h264-smoke --parallel 2
+          cmake --build build/linux --target svnc-desktop h264-smoke wayland-smoke --parallel 2
+          build/linux/wayland-smoke
           build/linux/h264-smoke software
           build/linux/h264-smoke auto
           go test -c -o /tmp/svnc-rfb.test ./tests/integration
