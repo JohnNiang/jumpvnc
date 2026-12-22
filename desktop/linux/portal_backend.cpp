@@ -1457,7 +1457,17 @@ private:
             spa_pod_builder_prop(&b, SPA_PARAM_META_type, 0);
             spa_pod_builder_id(&b, SPA_META_Cursor);
             spa_pod_builder_prop(&b, SPA_PARAM_META_size, 0);
-            spa_pod_builder_int(&b, static_cast<int32_t>(sizeof(spa_meta_cursor) + sizeof(spa_meta_bitmap) + 256 * 256 * 4));
+            // Offer a range: Mutter only attaches metadata for a 384x384 cursor
+            // buffer, while KWin accepts a smaller size. A fixed 256x256 request
+            // makes GNOME omit the cursor entirely.
+            spa_pod_frame cursorSize{};
+            spa_pod_builder_push_choice(&b, &cursorSize, SPA_CHOICE_Range, 0);
+            const int32_t cursorMetaMax = static_cast<int32_t>(
+                sizeof(spa_meta_cursor) + sizeof(spa_meta_bitmap) + 384 * 384 * 4);
+            spa_pod_builder_int(&b, cursorMetaMax);
+            spa_pod_builder_int(&b, static_cast<int32_t>(sizeof(spa_meta_cursor)));
+            spa_pod_builder_int(&b, cursorMetaMax);
+            spa_pod_builder_pop(&b, &cursorSize);
             params[nParams++] = static_cast<const spa_pod *>(spa_pod_builder_pop(&b, &curFrame));
         }
 
@@ -1672,22 +1682,15 @@ private:
         const size_t totalBytes = static_cast<size_t>(w) * h * 4;
         if (pixels.size() != totalBytes || stagedPixels_.size() != totalBytes) return;
 
-        if (resized || stagedFullDamage_ || stagedDamages_.empty()) {
+        if (resized) {
             memcpy(pixels.data(), stagedPixels_.data(), totalBytes);
             rfbMarkRectAsModified(screen, 0, 0, w, h);
+        } else if (stagedFullDamage_ || stagedDamages_.empty()) {
+            svncDiffAndCopyRegion(screen, pixels, stagedPixels_.data(), w, h, 0, 0, w, h);
         } else {
             for (const Rect &r : stagedDamages_) {
-                int x1 = std::clamp(r.x, 0, w);
-                int y1 = std::clamp(r.y, 0, h);
-                int x2 = std::clamp(r.x + r.w, 0, w);
-                int y2 = std::clamp(r.y + r.h, 0, h);
-                if (x2 <= x1 || y2 <= y1) continue;
-                for (int y = y1; y < y2; ++y) {
-                    memcpy(pixels.data() + (static_cast<size_t>(y) * w + x1) * 4,
-                           stagedPixels_.data() + (static_cast<size_t>(y) * w + x1) * 4,
-                           static_cast<size_t>(x2 - x1) * 4);
-                }
-                rfbMarkRectAsModified(screen, x1, y1, x2, y2);
+                svncDiffAndCopyRegion(screen, pixels, stagedPixels_.data(), w, h,
+                                      r.x, r.y, r.x + r.w, r.y + r.h);
             }
         }
         stagedDirty_ = false;
@@ -1707,7 +1710,7 @@ private:
         if (cur.posDirty) {
             svncUpdateCursorPosition(screen, cur.x, cur.y);
         }
-        if (cur.shapeDirty && cur.width > 0 && cur.height > 0 && cur.width <= 256 && cur.height <= 256 &&
+        if (cur.shapeDirty && cur.width > 0 && cur.height > 0 && cur.width <= 384 && cur.height <= 384 &&
             cur.pixels.size() == static_cast<size_t>(cur.width) * cur.height * 4) {
             const bool swapRB = isPortalPixelSwapRB(cur.format);
             const bool hasAlpha = (cur.format == SPA_VIDEO_FORMAT_RGBA || cur.format == SPA_VIDEO_FORMAT_BGRA);

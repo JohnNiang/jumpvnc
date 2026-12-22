@@ -236,6 +236,7 @@ func (d *Desktop) fileSession() (*session, error) {
 }
 
 func main() {
+	configureWebKit()
 	mygo.Theme.SetSource(mygo.ThemeLight)
 	// Keep connection profiles and window state across the JumpVNC display rename.
 	dataDir, err := mygo.App.Path(mygo.PathAppData)

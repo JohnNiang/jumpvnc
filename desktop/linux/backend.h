@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
@@ -125,10 +126,44 @@ inline void svncUpdateCursorPosition(rfbScreenInfoPtr screen, int rawX, int rawY
     }
 }
 
+inline void svncDiffAndCopyRegion(rfbScreenInfoPtr screen, std::vector<char> &pixels,
+                                  const char *staged, int w, int h,
+                                  int rx1, int ry1, int rx2, int ry2) {
+    rx1 = std::clamp(rx1, 0, w);
+    ry1 = std::clamp(ry1, 0, h);
+    rx2 = std::clamp(rx2, 0, w);
+    ry2 = std::clamp(ry2, 0, h);
+    if (rx2 <= rx1 || ry2 <= ry1) return;
+    for (int y = ry1; y < ry2; y += 64) {
+        int bottom = std::min(y + 64, ry2);
+        int run = -1;
+        for (int x = rx1; x < rx2; x += 64) {
+            int right = std::min(x + 64, rx2);
+            const size_t rowBytes = static_cast<size_t>(right - x) * 4;
+            bool changed = false;
+            for (int row = y; row < bottom && !changed; ++row) {
+                const size_t offset = (static_cast<size_t>(row) * w + x) * 4;
+                changed = memcmp(pixels.data() + offset, staged + offset, rowBytes) != 0;
+            }
+            if (changed) {
+                for (int row = y; row < bottom; ++row) {
+                    const size_t offset = (static_cast<size_t>(row) * w + x) * 4;
+                    memcpy(pixels.data() + offset, staged + offset, rowBytes);
+                }
+                if (run < 0) run = x;
+            } else if (run >= 0) {
+                rfbMarkRectAsModified(screen, run, y, x, bottom);
+                run = -1;
+            }
+        }
+        if (run >= 0) rfbMarkRectAsModified(screen, run, y, rx2, bottom);
+    }
+}
+
 inline bool svncSetCursorFromBytes(rfbScreenInfoPtr screen, const uint8_t *src,
                                    uint32_t width, uint32_t height, int hotX, int hotY,
                                    bool swapRB, bool hasAlpha) {
-    if (!screen || !src || !width || !height || width > 256 || height > 256) return false;
+    if (!screen || !src || !width || !height || width > 384 || height > 384) return false;
     const size_t count = static_cast<size_t>(width) * height;
     std::vector<char> source(count, ' '), mask(count, ' ');
     for (size_t i = 0; i < count; ++i) {
