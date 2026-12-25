@@ -141,6 +141,25 @@ test('Mac Command maps to Control and paste waits for clipboard sync before key 
     [0x76, 'KeyV', false], [0xffe3, 'ControlLeft', false]]);
 });
 
+test('held Ctrl+V consumes one file selection and repeated V keys, then permits text paste', async () => {
+  const events = [], requests = [];
+  class Base { _handleKeyEvent(...args) { events.push(args); } }
+  const client = new (nativeRFB(Base))();
+  client.beforePaste = async plain => requests.push(plain) === 1;
+  client._handleKeyEvent(0xffe3, 'ControlLeft', true);
+  client._handleKeyEvent(0x76, 'KeyV', true);
+  client._handleKeyEvent(0x76, 'KeyV', true);
+  await client._nativeKeyQueue;
+  client._handleKeyEvent(0x76, 'KeyV', false);
+  client._handleKeyEvent(0x76, 'KeyV', true);
+  client._handleKeyEvent(0x76, 'KeyV', false);
+  client._handleKeyEvent(0xffe3, 'ControlLeft', false);
+  await client._nativeKeyQueue;
+  assert.deepEqual(requests, [true, true]);
+  assert.deepEqual(events, [[0xffe3, 'ControlLeft', true], [0x76, 'KeyV', true],
+    [0x76, 'KeyV', false], [0xffe3, 'ControlLeft', false]]);
+});
+
 test('failed clipboard sync releases modifiers and permits the next paste', async () => {
   const events = [], errors = [];
   class Base { _handleKeyEvent(...args) { events.push(args); } }
@@ -198,4 +217,103 @@ test('switching Command paste to Control shortcut releases the old modifier firs
   listeners.keydown({ code: 'KeyU', metaKey: false, shiftKey: false, ctrlKey: true });
   assert.deepEqual(events.slice(2), [[0xffe1, 'ShiftLeft', false],
     [0xffe3, 'ControlLeft', false], [0xffe3, 'ControlLeft', true]]);
+});
+
+// Use noVNC's actual canvas scaling and coordinate conversions without a WebView.
+globalThis.window = { console };
+const { default: Display } = await import('./node_modules/@novnc/novnc/core/display.js');
+const { clientToElement } = await import('./node_modules/@novnc/novnc/core/util/element.js');
+
+function desktopFixture(t) {
+  const canvas = () => ({ width: 0, height: 0, style: {}, getContext: () => ({ drawImage() {}, getImageData() {} }) });
+  globalThis.document = { createElement: canvas };
+  t.after(() => { delete globalThis.document; });
+  const target = canvas();
+  const display = new Display(target);
+  display.resize(1600, 900);
+  const screen = {
+    clientWidth: 800, clientHeight: 600, scrollLeft: 0, scrollTop: 0,
+    get scrollWidth() { return Math.max(this.clientWidth, parseFloat(target.style.width)); },
+    get scrollHeight() { return Math.max(this.clientHeight, parseFloat(target.style.height)); },
+    scrollTo(x, y) {
+      this.scrollLeft = Math.max(0, Math.min(this.scrollWidth - this.clientWidth, x));
+      this.scrollTop = Math.max(0, Math.min(this.scrollHeight - this.clientHeight, y));
+    },
+    scrollBy(dx, dy) { this.scrollTo(this.scrollLeft + dx, this.scrollTop + dy); },
+  };
+  target.getBoundingClientRect = () => {
+    const width = parseFloat(target.style.width), height = parseFloat(target.style.height);
+    const left = Math.max(0, (screen.clientWidth - width) / 2) - screen.scrollLeft;
+    const top = Math.max(0, (screen.clientHeight - height) / 2) - screen.scrollTop;
+    return { left, top, width, height, right: left + width, bottom: top + height };
+  };
+  class Base {
+    set scaleViewport(fit) { this._scaleViewport = fit; this._updateScale(); }
+    _updateScale() {
+      if (this._scaleViewport) display.autoscale(screen.clientWidth, screen.clientHeight);
+      else display.scale = 1;
+      this._fixScrollbars();
+    }
+    _fixScrollbars() { screen.scrollTo(screen.scrollLeft, screen.scrollTop); }
+    _shouldShowDotCursor() { return false; }
+    _refreshCursor() { this.rendered = this._cursorImage; }
+  }
+  const client = new (nativeRFB(Base))();
+  Object.assign(client, { _display: display, _screen: screen });
+  client.setDesktopScale(null);
+  const point = (x, y) => {
+    const pos = clientToElement(x, y, target);
+    return [display.absX(pos.x), display.absY(pos.y)];
+  };
+  return { client, screen, display, point };
+}
+
+test('original size and custom zoom preserve the remote centre after panning', t => {
+  const { client, point } = desktopFixture(t);
+  assert.equal(client.desktopScale, 0.5);
+  assert.equal(client.canPan, false);
+  assert.deepEqual(point(400, 300), [800, 450]);
+  client.setDesktopScale(1);
+  assert.equal(client.canPan, true);
+  assert.deepEqual(point(400, 300), [800, 450]);
+  assert.deepEqual(point(120, 30), [520, 180]);
+  client.panBy(-80, 60);
+  assert.deepEqual(point(400, 300), [720, 510]);
+  client.setDesktopScale(1.5);
+  assert.deepEqual(point(400, 300), [720, 510]);
+  assert.deepEqual(point(40, 15), [480, 320]);
+  client.panBy(30, -15);
+  assert.deepEqual(point(40, 15), [500, 310]);
+  client.setDesktopScale(null);
+  assert.equal(client.canPan, false);
+  assert.deepEqual(point(400, 300), [800, 450]);
+});
+
+test('fixed zoom survives window and framebuffer changes until fit is selected', t => {
+  const { client, screen, display } = desktopFixture(t);
+  const changes = [];
+  client.onViewportChange = () => changes.push([client.desktopScale, client.canPan]);
+  client.setDesktopScale(1.25);
+  screen.clientWidth = 2000;
+  client._updateScale(); // Only vertical scrolling remains.
+  display.resize(800, 400);
+  client._updateScale();
+  client.setDesktopScale(null);
+  screen.clientWidth = 600;
+  client._updateScale();
+  assert.deepEqual(changes, [[1.25, true], [1.25, true], [1.25, false], [1.5, false], [0.75, false]]);
+});
+
+test('desktop zoom scales cursor hotspots in CSS pixels even on a Retina screen', t => {
+  const { client } = desktopFixture(t);
+  globalThis.devicePixelRatio = 2;
+  t.after(() => { delete globalThis.devicePixelRatio; });
+  const image = { w: 8, h: 8, hotx: 4, hoty: 2, rgbaPixels: new Uint8Array(256) };
+  client._cursorImage = image;
+  client.setDesktopScale(1.5);
+  assert.deepEqual([client.rendered.w, client.rendered.hotx, client.rendered.hoty], [12, 6, 3]);
+  client.setDesktopScale(1);
+  assert.equal(client.rendered, image);
+  client.setDesktopScale(null);
+  assert.deepEqual([client.rendered.w, client.rendered.hotx, client.rendered.hoty], [4, 2, 1]);
 });

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"time"
 
@@ -22,9 +23,8 @@ type Manager struct {
 	libraryBar     ui.TitleBar
 	libraryLabel   string
 	closeLabel     string
-	controlLabel   string
-	filesLabel     string
 	networkLabel   string
+	filesLabel     string
 	importsMu      sync.Mutex
 	pendingImports []string
 }
@@ -53,7 +53,7 @@ func (m *Manager) ShowSelectionMenu(ctx context.Context, x, y int, deleteLabel s
 		{Label: deleteLabel, Click: func(*mygo.MenuItem, *mygo.Window) { chosen = true }},
 	})
 	mygo.RunOnMain(func() {
-		if len(m.tabs) > 1 {
+		if m.tabBarVisible(win.IsFullScreen()) {
 			y += tabBarHeight
 		}
 		menu.PopupAt(win, x, y)
@@ -104,10 +104,11 @@ type viewerSession struct {
 }
 
 type Viewer struct {
-	mu       sync.RWMutex
-	closing  sync.WaitGroup
-	sessions map[*mygo.Page]*viewerSession
-	front    *mygo.Page // Only read or changed on the UI thread.
+	mu             sync.RWMutex
+	closing        sync.WaitGroup
+	sessions       map[*mygo.Page]*viewerSession
+	front          *mygo.Page           // Written on the UI thread under mu; background readers take mu.
+	clipboardGuard unlockClipboardGuard // Only used on the UI thread.
 }
 
 func (v *Viewer) caller(ctx context.Context) (*viewerSession, error) {
@@ -125,6 +126,15 @@ func (v *Viewer) Defaults(ctx context.Context) (Server, error) {
 	if err != nil {
 		return Server{}, err
 	}
+	// noVNC can still be awaiting codec detection at DOMContentLoaded.
+	// Defaults runs after the page subscribes to window state changes.
+	page := mygo.CallerPage(ctx)
+	mygo.RunOnMain(func() {
+		desktopForeground.EmitPage(page, v.front == page)
+		if win := mygo.CallerWindow(ctx); win != nil {
+			desktopFullScreen.EmitPage(page, win.IsFullScreen())
+		}
+	})
 	if state.launch != nil {
 		return state.server, nil
 	}
@@ -149,6 +159,29 @@ func (v *Viewer) SaveProfile(ctx context.Context, p Profile) (Server, error) {
 		return Server{}, errors.New("请在 JumpServer 中管理此连接")
 	}
 	return state.store.saveConnectionProfile(state.server.ID, p)
+}
+
+// Reconnect never replays a JumpServer grant or a one-time trust decision.
+// Classify dial failures here, before IPC turns them into localized strings.
+func (v *Viewer) Reconnect(ctx context.Context, p Profile) (Connection, error) {
+	state, err := v.caller(ctx)
+	if err != nil {
+		return Connection{}, err
+	}
+	if state.launch != nil {
+		return Connection{}, errors.New("请从 JumpServer 重新连接")
+	}
+	p.TrustHost, p.TrustHostKey = "", ""
+	c, err := v.Connect(ctx, p)
+	if c.ID != "" {
+		if s, e := state.desktop.sessionByID(c.ID); e == nil && s.unlock != nil {
+			s.unlock.autoConsumed.Store(true)
+		}
+	}
+	if isNetworkError(err) || errors.Is(err, io.EOF) {
+		return Connection{Retryable: true}, nil
+	}
+	return c, err
 }
 
 func (v *Viewer) Connect(ctx context.Context, p Profile) (Connection, error) {
@@ -200,13 +233,13 @@ func (v *Viewer) RememberIdentity(ctx context.Context, target Profile, previous 
 	return state.store.rememberIdentity(state.server.ID, target, previous)
 }
 
-func (v *Viewer) Disconnect(ctx context.Context) error {
+func (v *Viewer) Disconnect(ctx context.Context) (bool, error) {
 	state, err := v.caller(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
-	state.desktop.Disconnect()
-	return nil
+	networkLost := state.desktop.disconnect()
+	return networkLost && state.launch == nil, nil
 }
 
 func (d *Desktop) sessionByID(id string) (*session, error) {
@@ -232,6 +265,15 @@ func (v *Viewer) Performance(ctx context.Context, id string) (Performance, error
 	}
 	return state.desktop.Performance(id)
 }
+
+func (v *Viewer) OpenFiles(ctx context.Context, id string) (FileService, error) {
+	s, err := v.callerSession(ctx, id)
+	if err != nil {
+		return FileService{}, err
+	}
+	return s.openFiles(ctx), nil
+}
+
 func (v *Viewer) List(ctx context.Context, dir string) ([]FileEntry, error) {
 	state, err := v.caller(ctx)
 	if err != nil {
@@ -246,22 +288,29 @@ func (v *Viewer) Mkdir(ctx context.Context, dir, name string) error {
 	}
 	return state.desktop.Mkdir(dir, name)
 }
-func (v *Viewer) UploadDialog(ctx context.Context, dir, locale string) (UploadResult, error) {
+func (v *Viewer) UploadDialog(ctx context.Context, dir, locale string) (TransferResult, error) {
 	state, err := v.caller(ctx)
 	if err != nil {
-		return UploadResult{}, err
+		return TransferResult{}, err
 	}
-	return state.desktop.UploadDialog(ctx, dir, locale)
+	return state.desktop.uploadDialog(ctx, dir, locale, false)
 }
-func (v *Viewer) UploadDrop(ctx context.Context, paths []string, dir, locale string) (UploadResult, error) {
+func (v *Viewer) UploadFolder(ctx context.Context, dir, locale string) (TransferResult, error) {
 	state, err := v.caller(ctx)
 	if err != nil {
-		return UploadResult{}, err
+		return TransferResult{}, err
+	}
+	return state.desktop.uploadDialog(ctx, dir, locale, true)
+}
+func (v *Viewer) UploadDrop(ctx context.Context, paths []string, dir, locale string) (TransferResult, error) {
+	state, err := v.caller(ctx)
+	if err != nil {
+		return TransferResult{}, err
 	}
 	return state.desktop.UploadDrop(ctx, paths, dir, locale)
 }
 
-func (v *Viewer) CancelUpload(ctx context.Context, id string) error {
+func (v *Viewer) CancelTransfer(ctx context.Context, id string) error {
 	state, err := v.caller(ctx)
 	if err != nil {
 		return err
@@ -270,17 +319,30 @@ func (v *Viewer) CancelUpload(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	s.cancelUpload(id)
+	s.cancelTransfer(id)
 	return nil
 }
 
-func (v *Viewer) Download(ctx context.Context, paths []string, locale string) (int, error) {
+func (v *Viewer) Download(ctx context.Context, paths []string, locale string) (TransferResult, error) {
 	state, err := v.caller(ctx)
 	if err != nil {
-		return 0, err
+		return TransferResult{}, err
 	}
 	return state.desktop.Download(ctx, paths, locale)
 }
+
+func (v *Viewer) RetryTransfer(ctx context.Context, id, locale string) (TransferResult, error) {
+	state, err := v.caller(ctx)
+	if err != nil {
+		return TransferResult{}, err
+	}
+	s, err := state.desktop.fileSession()
+	if err != nil {
+		return TransferResult{}, err
+	}
+	return transferFiles(ctx, s, nil, id, locale)
+}
+
 func (v *Viewer) detach(page *mygo.Page) {
 	v.mu.Lock()
 	state := v.sessions[page]
@@ -288,6 +350,13 @@ func (v *Viewer) detach(page *mygo.Page) {
 	v.mu.Unlock()
 	if state != nil {
 		// A dial in progress can finish after its tab has gone.
-		v.closing.Go(state.desktop.Disconnect)
+		v.closing.Go(func() {
+			if state.launch == nil {
+				if s, err := state.desktop.active(); err == nil {
+					s.lockBeforeClose()
+				}
+			}
+			state.desktop.Disconnect()
+		})
 	}
 }

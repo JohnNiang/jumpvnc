@@ -56,6 +56,20 @@ test('manual send updates the local clipboard so polling cannot undo it', async 
   assert.deepEqual(written, ['手动文本']);
 });
 
+test('editing unlock credentials pauses local and remote clipboard updates', async () => {
+  const { sent, local, sync, written } = fixture();
+  sync.pause(true);
+  local.text = 'local only';
+  await sync.sync(true);
+  await sync.receive('remote');
+  assert.deepEqual(written, []);
+  assert.deepEqual(sent, []);
+  sync.pause(false);
+  local.text = 'new copy';
+  await sync.sync();
+  assert.deepEqual(sent, ['new copy']);
+});
+
 test('disconnect cancels reads and queued writes from the previous connection', async () => {
   let finishRead;
   const sent = [], written = [];
@@ -97,4 +111,67 @@ test('disabling automatic sync during a read keeps the clipboard manual in both 
   await sync.send('manual');
   assert.deepEqual(written, ['remote']);
   assert.deepEqual(sent, ['manual']);
+});
+
+test('paste previews files in preference to text, and forces a normal text update otherwise', async () => {
+  const { sync, local, sent } = fixture();
+  const files = { id: 'token', names: ['会议记录.txt', 'data.csv'] };
+  const previews = [];
+  const paste = value => sync.paste(includeText => {
+    assert.equal(includeText, true);
+    return value;
+  }, () => true, selection => previews.push(selection));
+  assert.equal(await paste({ ...local, files }), true);
+  assert.deepEqual(previews, [files]);
+  assert.deepEqual(sent, []);
+  local.text = 'a\r\nb';
+  await sync.sync();
+  assert.equal(await paste(local), false);
+  await sync.sync();
+  assert.deepEqual(sent, ['a\nb', 'a\nb']);
+});
+
+test('manual clipboard mode allows file confirmation without requesting or sending text', async () => {
+  const sync = clipboardSync({ automatic: () => false, send: assert.fail });
+  const files = { id: 'token', names: ['report.pdf'] };
+  const previews = [];
+  const paste = selection => sync.paste(includeText => {
+    assert.equal(includeText, false);
+    return { focused: true, files: selection, hasText: true, text: 'private' };
+  }, () => true, value => previews.push(value));
+  assert.equal(await paste(files), true);
+  assert.equal(await paste(), false);
+  assert.deepEqual(previews, [files]);
+});
+
+test('background, unfocused and paused sessions suppress paste without previewing files', async () => {
+  const { sync } = fixture();
+  assert.equal(await sync.paste(assert.fail, () => false, assert.fail), true);
+  assert.equal(await sync.paste(() => ({ focused: false, files: {} }), () => true, assert.fail), true);
+  sync.pause(true);
+  assert.equal(await sync.paste(assert.fail, () => true, assert.fail), true);
+});
+
+test('a paste completing after a tab switch or disconnect is discarded', async () => {
+  for (const disconnect of [false, true]) {
+    const { sync, sent, local } = fixture();
+    let current = true, finish;
+    const discarded = [];
+    const pending = sync.paste(() => new Promise(resolve => { finish = resolve; }), () => current, assert.fail,
+      id => discarded.push(id));
+    await Promise.resolve();
+    if (disconnect) sync.stop();
+    else current = false;
+    finish({ ...local, files: { id: 'stale' } });
+    assert.equal(await pending, true);
+    assert.deepEqual(discarded, ['stale']);
+    assert.deepEqual(sent, []);
+  }
+});
+
+test('disconnect consumes a paste queued behind an earlier clipboard read', async () => {
+  const { sync } = fixture();
+  const pending = sync.paste(assert.fail, () => true, assert.fail);
+  sync.stop();
+  assert.equal(await pending, true);
 });

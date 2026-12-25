@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -13,8 +12,8 @@ func TestMeasuredConnCountsVNCBytes(t *testing.T) {
 	local, remote := net.Pipe()
 	defer local.Close()
 	defer remote.Close()
-	var received, sent atomic.Int64
-	conn := &measuredConn{Conn: local, received: &received, sent: &sent}
+	s := &session{started: time.Now()}
+	conn := &measuredConn{Conn: local, session: s}
 	done := make(chan error, 1)
 	go func() {
 		if _, err := remote.Write([]byte("frame")); err != nil {
@@ -33,8 +32,8 @@ func TestMeasuredConnCountsVNCBytes(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if received.Load() != 5 || sent.Load() != 3 {
-		t.Fatalf("received=%d sent=%d", received.Load(), sent.Load())
+	if s.received.Load() != 5 || s.sent.Load() != 3 {
+		t.Fatalf("received=%d sent=%d", s.received.Load(), s.sent.Load())
 	}
 }
 

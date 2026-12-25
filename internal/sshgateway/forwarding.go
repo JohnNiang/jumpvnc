@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/jumpserver/jumpvnc/internal/vnc"
 )
 
 type forwardRequest struct {
@@ -56,7 +58,7 @@ func (s *Server) forward(ctx context.Context, incoming ssh.NewChannel, log *slog
 	go denyRequests(requests, done, log)
 
 	log.Info("ssh.forward", "result", "allowed")
-	s.relayVNC(ctx, channel, backend.TCPConn, log)
+	s.relayVNC(ctx, channel, backend, nil, log)
 }
 
 // desktopStream supports half-close for both SSH channels and TCP viewers.
@@ -65,19 +67,29 @@ type desktopStream interface {
 	CloseWrite() error
 }
 
-func (s *Server) relayVNC(ctx context.Context, channel desktopStream, backend *net.TCPConn, log *slog.Logger) {
-	s.relayDesktop(ctx, channel, backend, backend, log)
-}
-
-func (s *Server) relayDesktop(ctx context.Context, channel desktopStream, backend *net.TCPConn, download io.Reader, log *slog.Logger) {
+func (s *Server) relayVNC(ctx context.Context, channel desktopStream, backend vnc.Desktop, requests <-chan *ssh.Request, log *slog.Logger) {
+	s.desktops.enter()
+	defer s.desktops.leave()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var unlock desktopUnlock
+	download := io.TeeReader(backend.TCPConn, &unlock.proof)
 	if s.Connections != nil {
 		peer, _ := ctx.Value(peerKey{}).(desktopPeer)
-		var proof rfbAuthProof
-		download = io.TeeReader(download, &proof)
-		untrack := s.Connections.track(peer, s.cfg.VNC.ViewOnly, &proof, cancel)
+		untrack := s.Connections.track(peer, s.cfg.VNC.ViewOnly, &unlock.proof, cancel)
 		defer untrack()
+	}
+	if requests != nil {
+		ch, ok := channel.(ssh.Channel)
+		if ok && backend.Control != nil && backend.ConsoleAccount != nil &&
+			!s.cfg.VNC.ViewOnly && !s.cfg.VNC.Compatibility.Enabled && s.cfg.VNC.Engine == "libvncserver" {
+			unlock.control = backend.Control
+			unlock.account = backend.ConsoleAccount
+			unlock.send = ch.SendRequest
+			go unlock.serve(ctx, &s.desktops, requests)
+		} else {
+			go denyRequests(requests, ctx.Done(), log)
+		}
 	}
 	stop := context.AfterFunc(ctx, func() { backend.Close(); channel.Close() })
 	defer stop()
@@ -89,7 +101,7 @@ func (s *Server) relayDesktop(ctx context.Context, channel desktopStream, backen
 	}
 	toVNC := make(chan transfer, 1)
 	go func() {
-		n, err := io.Copy(backend, channel)
+		n, err := io.Copy(backend.TCPConn, channel)
 		backend.CloseWrite()
 		if !closedNormally(err) {
 			backend.Close()

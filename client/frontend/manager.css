@@ -216,7 +216,10 @@ dialog input:not([type="checkbox"]), dialog select { display: block; width: 100%
 form[data-protocol="vnc"] .connection-advanced { border: 0; padding: 0; }
 form[data-protocol="vnc"] .connection-advanced > summary { display: none; }
 
-label.checkbox-row { display: flex; align-items: center; gap: 6px; margin-top: 17px; }
+label.checkbox-row { display: flex; align-items: center; gap: 6px; }
+#server-form label { font-size: 13px; }
+#server-form .checkbox-row { gap: 8px; color: #233132; }
+#server-form input[type="checkbox"] { margin: 0; accent-color: #117863; }
 input[type="checkbox"] { accent-color: var(--accent); }
 .form-note { display: flex; align-items: center; gap: 5px; color: var(--muted); margin-top: 19px; font-size: 11px; }
 .form-note .icon { width: 12px; height: 12px; }

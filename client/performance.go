@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io"
 	"slices"
-	"sync/atomic"
 	"time"
 )
 
@@ -71,20 +70,32 @@ func (s *session) performance(now time.Time) Performance {
 }
 
 type measuredConn struct {
-	Conn     io.ReadWriteCloser
-	received *atomic.Int64
-	sent     *atomic.Int64
+	Conn    io.ReadWriteCloser
+	session *session
 }
 
 func (c *measuredConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	c.received.Add(int64(n))
+	c.session.received.Add(int64(n))
+	if a := c.session.transfer.Load(); a != nil && n > 0 {
+		if start := a.pending.Swap(0); start != 0 {
+			wait := int64(time.Since(c.session.started)) - start
+			if wait > a.response.Load() {
+				a.response.Store(wait)
+			}
+		}
+	}
 	return n, err
 }
 
 func (c *measuredConn) Write(p []byte) (int, error) {
+	// The next inbound bytes need not be a reply to this input. Use the
+	// interval only as a hint alongside SSH latency, never on its own.
+	if a := c.session.transfer.Load(); a != nil && len(p) > 0 {
+		a.pending.CompareAndSwap(0, int64(time.Since(c.session.started)))
+	}
 	n, err := c.Conn.Write(p)
-	c.sent.Add(int64(n))
+	c.session.sent.Add(int64(n))
 	return n, err
 }
 

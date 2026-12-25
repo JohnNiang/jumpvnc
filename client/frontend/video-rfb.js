@@ -6,8 +6,70 @@
 import { qemuAudioEncoding } from './system-audio.js';
 import { captureStatusEncoding, cursorStatusEncoding } from './rfb-performance.js';
 
+const backgroundInterval = 500;
+
 export function videoRFB(BaseRFB, encodings, supportsH264) {
   return class VideoRFB extends BaseRFB {
+    _background = false;
+
+    setForeground(active) {
+      if (this._background === !active) return;
+      this._background = !active;
+      this._stopVideoRequests();
+      clearTimeout(this._backgroundTimer);
+      this._backgroundTimer = null;
+      if (this._rfbConnectionState !== 'connected') return;
+      if (active) {
+        this._resumeContinuousUpdates();
+        BaseRFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
+      } else if (this._enabledContinuousUpdates) {
+        this._enabledContinuousUpdates = false;
+        this._waitingForEnd = true;
+        BaseRFB.messages.enableContinuousUpdates(this._sock, false, 0, 0, 0, 0);
+        this._scheduleBackgroundUpdate();
+      }
+    }
+
+    _resumeContinuousUpdates() {
+      if (!this._supportsContinuousUpdates || this._waitingForEnd) return;
+      this._enabledContinuousUpdates = true;
+      this._updateContinuousUpdates();
+    }
+
+    _scheduleBackgroundUpdate() {
+      // Schedule from the last reply so an idle desktop never builds a request queue.
+      if (this._backgroundTimer != null) return;
+      this._backgroundTimer = setTimeout(() => {
+        this._backgroundTimer = null;
+        if (!this._background || this._rfbConnectionState !== 'connected') return;
+        BaseRFB.messages.fbUpdateRequest(this._sock, true, 0, 0, this._fbWidth, this._fbHeight);
+      }, backgroundInterval);
+    }
+
+    _normalMsg() {
+      if (!this._background && !this._waitingForEnd) return super._normalMsg();
+      const type = this._FBU.rects > 0 ? 0 : this._sock.rQpeek8();
+      if (this._background && type === 0) {
+        // noVNC normally asks for the next frame immediately after decoding.
+        // Keep its multipart decoder, but pace that request as well as prefetch.
+        if (!this._FBU.rects) this._sock.rQshift8();
+        const complete = this._framebufferUpdate();
+        if (complete) this._scheduleBackgroundUpdate();
+        return complete;
+      }
+      // EndOfContinuousUpdates advertises support or acknowledges a disable.
+      // A rapid tab switch may bring the page back before the reply arrives.
+      if (type === 150) {
+        this._sock.rQshift8();
+        this._supportsContinuousUpdates = true;
+        this._waitingForEnd = false;
+        if (this._background) this._scheduleBackgroundUpdate();
+        else this._resumeContinuousUpdates();
+        return true;
+      }
+      return super._normalMsg();
+    }
+
     get cursorMode() { return this._cursorMode ?? 'auto'; }
     set cursorMode(value) {
       if (!['auto', 'remote', 'local'].includes(value) || value === this.cursorMode) return;
@@ -39,7 +101,7 @@ export function videoRFB(BaseRFB, encodings, supportsH264) {
 
     _framebufferUpdate() {
       const complete = super._framebufferUpdate();
-      if (complete && this.videoMbps && !this._enabledContinuousUpdates) {
+      if (complete && !this._background && this.videoMbps && !this._enabledContinuousUpdates) {
         // noVNC sends the normal request immediately. A throttled WebView timer must never gate it.
         this._stopVideoRequests();
         this._requestsSinceUpdate = 0;
@@ -66,6 +128,7 @@ export function videoRFB(BaseRFB, encodings, supportsH264) {
 
     _disconnect() {
       this._stopVideoRequests();
+      clearTimeout(this._backgroundTimer);
       super._disconnect();
     }
 

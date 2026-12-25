@@ -20,10 +20,17 @@ export function applyCredentials(profile, values) {
   return profile;
 }
 
-export function profileToSave(profile, values = {}) {
-  const next = applyCredentials({ ...profile }, values);
-  next.storedPassword = !!next.vncPassword || profile.storedPassword;
-  next.storedSSHPassword = !!next.sshPassword || profile.storedSSHPassword;
+export function canSavePasswords() {
+  const platform = globalThis.window?.mygo?.platform;
+  return platform === 'darwin' || platform === 'win32';
+}
+
+// VNC and SSH may prompt separately. Save only this prompt's input, retaining
+// the other credential by reference, never by copying a one-time password.
+export function profileToSave(profile, values, saved = profile) {
+  const next = applyCredentials({ ...profile, vncPassword: '', sshPassword: '' }, values);
+  next.storedPassword = !!next.vncPassword || !!saved.storedPassword;
+  next.storedSSHPassword = !!next.sshPassword || !!saved.storedSSHPassword;
   return next;
 }
 
@@ -42,82 +49,88 @@ export function credentialsTitle(fields) {
 export async function promptCredentials(profile, fields, message, onSave) {
   const dialog = document.getElementById('credentials-dialog');
   const form = document.getElementById('credentials-form');
-  const save = document.getElementById('credentials-save');
-  form.querySelectorAll('button').forEach(button => { button.disabled = false; });
+  const remember = document.getElementById('credentials-remember');
+  const label = remember.closest('label');
+  const feedback = document.getElementById('credentials-message');
   const savingPassword = fields.some(name => name.endsWith('Password'));
-  const saveLabel = savingPassword ? t('viewer.credentials.saveToKeychain') : t('common.save');
-  save.textContent = saveLabel;
-  save.hidden = !onSave || (savingPassword && window.mygo?.platform !== 'darwin');
+  label.hidden = !onSave || (savingPassword && !canSavePasswords());
+  label.querySelector('span').textContent = savingPassword
+    ? t('viewer.credentials.rememberPassword') : t('viewer.credentials.rememberUsername');
+  remember.checked = false;
+  remember.disabled = label.hidden;
   document.getElementById('credentials-title').textContent = credentialsTitle(fields);
-  document.getElementById('credentials-message').textContent = message
-    ? localizeBackendMessage(message)
-    : '';
+  feedback.dataset.error = 'false';
+  feedback.textContent = message ? localizeBackendMessage(message) : '';
   for (const row of form.querySelectorAll('[data-credential]')) {
     const name = row.dataset.credential;
     const input = form.elements[name];
     const show = fields.includes(name);
     row.hidden = !show;
+    row.querySelector('span').classList.toggle('sr-only', savingPassword && fields.length === 1);
     input.disabled = !show;
     input.required = show;
     input.value = name === 'user' || name === 'vncUsername' ? profile[name] || '' : '';
   }
-  let values;
+  const controls = form.querySelectorAll('input:enabled, button:enabled');
+  const submit = form.querySelector('button[type="submit"]');
+  const setSaving = saving => {
+    controls.forEach(control => { control.disabled = saving; });
+  };
   let finished = false;
-  let onCancel;
+  const onCancel = event => {
+    event.preventDefault();
+    if (!submit.disabled) cancelCredentials();
+  };
+  const onClose = () => {
+    // A queued close from the SSH prompt can arrive after VNC has reopened it.
+    if (!dialog.open) cancelCredentials();
+  };
   const closed = new Promise(resolve => {
-    const finish = accepted => {
+    const finish = values => {
       if (finished) return;
       finished = true;
-      if (accepted) values = Object.fromEntries(new FormData(form));
       if (dialog.open) dialog.close();
-      resolve(accepted);
+      resolve(values);
     };
-    activeCancel = () => finish(false);
-    form.onsubmit = event => { event.preventDefault(); finish(true); };
-    onCancel = event => { event.preventDefault(); finish(false); };
+    activeCancel = () => finish(null);
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (finished || submit.disabled) return;
+      const values = Object.fromEntries(new FormData(form));
+      if (!remember.disabled && remember.checked) {
+        setSaving(true);
+        try {
+          await onSave(profile, values);
+        } catch (err) {
+          if (finished) return;
+          setSaving(false);
+          remember.checked = false;
+          feedback.dataset.error = 'true';
+          feedback.textContent = localizeBackendMessage(err?.message || String(err));
+          submit.focus();
+          return;
+        }
+      }
+      finish(values);
+    };
     dialog.addEventListener('cancel', onCancel);
-    dialog.addEventListener('close', activeCancel, { once: true });
+    dialog.addEventListener('close', onClose);
     document.getElementById('credentials-cancel').onclick = activeCancel;
   });
-  let saving = false;
-  save.onclick = async () => {
-    if (saving || !form.reportValidity()) return;
-    const values = Object.fromEntries(new FormData(form));
-    const next = profileToSave(profile, values);
-    saving = true;
-    const controls = [...form.querySelectorAll('input, button')];
-    const disabled = controls.map(input => input.disabled);
-    controls.forEach(input => { input.disabled = true; });
-    save.textContent = t('viewer.credentials.saving');
-    try {
-      const server = await onSave(next);
-      Object.assign(profile, server.profile, { vncPassword: next.vncPassword, sshPassword: next.sshPassword });
-      if (dialog.open) document.getElementById('credentials-message').textContent = t('viewer.credentials.saved');
-    } catch (err) {
-      if (dialog.open) document.getElementById('credentials-message').textContent = localizeBackendMessage(err?.message || String(err));
-    } finally {
-      saving = false;
-      if (!finished) {
-        save.textContent = saveLabel;
-        controls.forEach((input, i) => { input.disabled = disabled[i]; });
-      }
-    }
-  };
-  let accepted;
   try {
     dialog.showModal();
     form.querySelector('input:not([disabled])')?.focus();
-    accepted = await closed;
+    const values = await closed;
+    if (!values) return false;
+    applyCredentials(profile, values);
+    return true;
   } finally {
-    dialog.removeEventListener('close', activeCancel);
+    dialog.removeEventListener('close', onClose);
     dialog.removeEventListener('cancel', onCancel);
     activeCancel = undefined;
     form.onsubmit = null;
-    save.onclick = null;
     document.getElementById('credentials-cancel').onclick = null;
+    setSaving(false);
     form.reset();
   }
-  if (!accepted) return false;
-  applyCredentials(profile, values);
-  return true;
 }

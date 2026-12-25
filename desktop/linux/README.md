@@ -28,7 +28,7 @@ sudo cmake --install /tmp/svnc-linux-build --prefix /opt/svnc
 go build -o bin/jumpvnc-server ./cmd/server
 ```
 
-准备私有配置和凭据（首次部署执行，保留已有 SSH 主机密钥）：
+以下步骤仅用于手动部署 `configs/linux.example.yaml` 的 SSH 公钥和独立 VNC 密码模式。使用发布包时请按[Linux 安装与管理](../../docs/linux-install.md)配置单密码接入。首次手动部署时保留已有 SSH 主机密钥。
 
 ```sh
 umask 077
@@ -38,11 +38,12 @@ cp configs/linux.example.yaml "$state/config.yaml"
 # 将配置中的 vnc.executable 设置为 /opt/svnc/backends/linux/svnc-desktop。
 ssh-keygen -t ed25519 -N '' -f "$state/ssh_host_ed25519_key"
 cp /path/to/client.pub "$state/authorized_keys"
-printf 'changeMe\n' > "$state/vnc-password.txt"
+# 在受保护的本地编辑器中写入独立的 VNC 密码，格式见下文。
+"${EDITOR:-vi}" "$state/vnc-password.txt"
 ./bin/jumpvnc-server -config "$state/config.yaml"
 ```
 
-示例密码必须换成自己的密码。后端密码文件是 1–8 字节可打印 ASCII 明文，可带一个结尾换行；与 TigerVNC 的 `vncpasswd` 文件不同。文件需为普通文件且组/其他用户无权限，后端拒绝符号链接。配置路径相对于 YAML 文件所在目录。SFTP 默认访问运行账户的 HOME，配置、凭据和后端程序须在 HOME 外；旧交换目录中的文件保留在原位置。
+后端密码文件是 1–8 字节可打印 ASCII 明文，可带一个结尾换行；与 TigerVNC 的 `vncpasswd` 文件不同。文件需为普通文件且组/其他用户无权限，后端拒绝符号链接。配置路径相对于 YAML 文件所在目录。SFTP 默认访问运行账户的 HOME，配置、凭据和后端程序须在 HOME 外；旧交换目录中的文件保留在原位置。
 
 以已登录桌面的普通用户运行，继承 `DISPLAY` 和 `XAUTHORITY`。可以沿用 [systemd 用户服务](../../deployments/jumpvnc.service)，从桌面终端导入环境后启动。仅监听 `127.0.0.1`，远程客户端仍通过 SSH 隧道接入；文件传输仅走专用 SFTP 目录。LibVNCServer 静态链接；FFmpeg、JPEG/zlib 和 X11 运行库采用动态链接，目标系统需安装与构建环境匹配的版本。Debian 13 对应 `libavcodec61 libavutil59 libswscale8 libjpeg62-turbo zlib1g libx11-6 libxtst6 libxfixes3`。NVENC/VAAPI 另需相应 GPU 驱动及设备访问权限，程序不会修改权限。发布包附带固定版本 LibVNCServer 源码和许可证；离线构建可把该源码解压至 `desktop/linux/libvncserver`，或用 `SVNC_DEPENDENCIES` 指定包含该目录的路径。
 

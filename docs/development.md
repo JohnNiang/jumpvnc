@@ -22,13 +22,13 @@ Agent 与桌面后端分别构建，根据平台选择后端：
 - [Windows LibVNCServer + DXGI 后端](../desktop/windows/README.md)：依赖准备、编译、系统服务部署与真实 RFB 验收。
 - [Linux LibVNCServer + X11 后端](../desktop/linux/README.md)：CMake 构建、运行依赖及隔离 Xvfb 测试。
 
-构建后按 [快速开始](../readmes/README.zh-hans.md#快速开始) 准备配置、密钥和密码。`configs/linux.example.yaml` 与 `configs/windows.service.example.yaml` 使用 LibVNCServer 后端。
+安装包默认使用[单密码接入](../readmes/README.zh-hans.md#快速开始)。手动部署时，`configs/windows.service.example.yaml` 使用同一认证方式，`configs/linux.example.yaml` 和 `configs/windows.example.yaml` 则演示 SSH 公钥与独立 VNC 密码的兼容配置。
 
 ### 可选的 TigerVNC 后端
 
 TigerVNC 仍是受支持的可选后端。`configs/server.example.yaml` 使用该后端，不是 Linux 打包后端的配置示例。需要 OpenSSH 客户端、TigerVNC 的桌面共享和密码工具；Debian 对应 `openssh-client`、`tigervnc-scraping-server` 和 `tigervnc-tools`。
 
-使用该配置时，通过 `vncpasswd` 生成配置中引用的 `vnc.passwd`。LibVNCServer 使用的是 1–8 字节可打印 ASCII 明文密码文件 `vnc-password.txt`，两种密码文件格式不能混用。
+使用该配置时，通过 `vncpasswd` 生成配置中引用的 `vnc.passwd`。手动配置的公钥模式 LibVNCServer 后端使用 1–8 字节可打印 ASCII 明文密码文件 `vnc-password.txt`，两种密码文件格式不能混用。单密码安装由服务端从连接密码派生桌面凭据，无需准备上述文件。
 
 ## 桌面客户端
 
@@ -96,4 +96,4 @@ CI 在完成后端构建及打包后执行：
 .\deployments\windows\installer\test.ps1 -Installer .\dist\jumpvnc-server-windows-amd64-setup.exe
 ```
 
-安装验收仅在一次性 Windows 构建环境运行，覆盖首次安装、升级保留凭据、管理窗口复制动作、截图和卸载保留配置。`/NoStartService=1` 仅用于该验收环境；正常安装自动启动服务。初始化不会覆盖已有配置、授权公钥、主机密钥或密码；连接密钥与主机密钥分别生成，私钥和配置只允许管理员及 SYSTEM 读取。
+安装验收仅在一次性 Windows 构建环境运行，覆盖首次安装、升级保留凭据、管理窗口复制动作、截图和卸载保留配置。`/NoStartService=1` 仅用于该验收环境；正常安装自动启动服务。升级会保留主机密钥和已有的连接密码。迁移旧版标准公钥配置时，安装程序备份 `service.yaml.before-password` 并切换到 `connection-password.txt`。配置、主机私钥和连接密码只允许管理员及 SYSTEM 读取。

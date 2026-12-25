@@ -143,13 +143,13 @@
         <label><span data-i18n="manager.dialog.host">服务器地址</span><input name="host" required placeholder="IP 地址或主机名" data-i18n-placeholder="manager.dialog.hostPlaceholder" autocomplete="off"></label>
         <label><span data-i18n="manager.dialog.port">端口</span><input name="port" type="number" min="1" max="65535" placeholder="5922"></label>
         <label class="wide" data-access-password><span data-i18n="manager.dialog.sshPassword">SSH 密码</span><input name="sshPassword" type="password" autocomplete="new-password" placeholder="连接时输入" data-i18n-placeholder="manager.dialog.sshPasswordPlaceholder"></label>
-        <label class="checkbox-row wide" data-access-password><input name="storedSSHPassword" type="checkbox" checked><span data-i18n="manager.dialog.saveSshPassword">保存 SSH 密码</span></label>
+        <label class="checkbox-row wide" data-access-password><input name="storedSSHPassword" type="checkbox"><span data-i18n="manager.dialog.saveSshPassword">保存连接密码</span></label>
         <details class="wide connection-advanced">
           <summary data-i18n="manager.dialog.advanced">高级设置</summary>
           <div class="fields">
             <label class="wide" data-user><span data-i18n="manager.dialog.sshUser">SSH 用户名</span><input name="user" placeholder="vncuser" autocomplete="off"></label>
             <label class="wide" data-vnc hidden><span data-i18n="manager.dialog.vncPassword">VNC 密码</span><input name="vncPassword" type="password" autocomplete="new-password" placeholder="可选，连接时填写" data-i18n-placeholder="manager.dialog.vncPasswordPlaceholder"></label>
-            <label class="checkbox-row wide" data-vnc hidden><input name="storedPassword" type="checkbox" checked><span data-i18n="manager.dialog.saveVncPassword">保存 VNC 密码</span></label>
+            <label class="checkbox-row wide" data-vnc hidden><input name="storedPassword" type="checkbox"><span data-i18n="manager.dialog.saveVncPassword">保存 VNC 密码</span></label>
             <label class="checkbox-row wide" data-vnc hidden><input name="sshTunnel" type="checkbox"><span data-i18n="manager.dialog.sshTunnel">使用 SSH 隧道</span></label>
             <label data-ssh-tunnel hidden><span data-i18n="manager.dialog.sshHost">SSH 服务器</span><input name="sshHost" autocomplete="off" disabled></label>
             <label data-ssh-tunnel hidden><span data-i18n="manager.dialog.sshPort">SSH 端口</span><input name="sshPort" type="number" min="1" max="65535" value="22" disabled></label>

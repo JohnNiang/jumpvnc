@@ -38,7 +38,7 @@ test('the sound tool requires audio support from both the current desktop and th
   });
   const button = new EventTarget();
   const dialog = new EventTarget();
-  dialog.querySelector = () => Object.assign(new EventTarget(), { style: { setProperty() {} } });
+  button.querySelector = dialog.querySelector = () => Object.assign(new EventTarget(), { style: { setProperty() {} } });
   const setDesktop = soundControls(button, dialog);
   const { rfb } = fixture();
   globalThis.AudioContext = class {};

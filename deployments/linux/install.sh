@@ -8,7 +8,7 @@ usage() {
 JumpVNC Server Linux installer
 Usage: bash install.sh [--no-start | --info]
   --no-start  Install now; start automatically at the next graphical desktop login.
-  --info      Show this user's current connection information and VNC password.
+  --info      Show the SVNC address, port, username and connection password file path.
   --help      Show this help.
 Run as the desktop user. The installer requests sudo for system files and dependencies.
 HELP
@@ -122,4 +122,4 @@ printf '\nJumpVNC 安装完成。\n'
 "$prefix/bin/jumpvnc-server" -connection-info -config "$state/config.yaml"
 printf '\n再次查看连接信息：bash /opt/jumpvnc/install.sh --info\n'
 printf '服务管理：systemctl --user status jumpvnc.service\n'
-printf '请按访问来源放行 TCP 5922。程序会随图形桌面登录自动启动。\n'
+printf '请按访问来源放行上方显示的 TCP 端口（默认 5922）。程序会随图形桌面登录自动启动。\n'

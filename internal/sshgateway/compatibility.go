@@ -57,7 +57,7 @@ func (s *Server) ServeVNC(ctx context.Context, listener net.Listener) error {
 			viewer := &idleConn{Conn: conn, timeout: time.Duration(s.cfg.SSH.Limits.IdleTimeoutSeconds) * time.Second}
 			viewer.enable()
 			ctx = context.WithValue(ctx, peerKey{}, desktopPeer{Address: conn.RemoteAddr().String()})
-			s.relayVNC(ctx, viewer, backend.TCPConn, log)
+			s.relayVNC(ctx, viewer, backend, nil, log)
 		})
 	}
 }

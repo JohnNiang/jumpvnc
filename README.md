@@ -36,7 +36,7 @@ JumpVNC is in early development. The [SVNC specification](docs/protocol.md) is a
 | --- | --- |
 | **Single port** | SSH carries both the VNC desktop and SFTP file transfer. Open only TCP `5922` by default. |
 | **File transfer** | Browse remote directories in the desktop window, drag files in from your computer, and download selected files. No VNC file-transfer extension is required. |
-| **SSH authentication** | Public key authentication, host verification, and encrypted transport. Desktop and file access are authorized separately. |
+| **SSH authentication** | One connection password covers both services. SSH verifies the host and encrypts traffic. Desktop and file permissions are independent. |
 | **Shareable connections** | Export and import `.svnc` connection files. They never contain passwords, private keys, or host trust state. |
 | **Video encoding** | H.264 video mode on Windows and Linux, with hardware encoding preferred and software fallback. Switch to Sharp mode for text-heavy work. |
 | **Remote audio** | Windows servers stream system audio from the default playback device to the Viewer. |
@@ -47,7 +47,7 @@ Linux supports X11 and Wayland (native protocols on Hyprland/wlroots and xdg-des
 
 - **Remote work and operations**: access a desktop from macOS, Windows, or Linux, run business software, troubleshoot issues, and move text and files between machines.
 - **File transfer for VNC**: upload local files and download remote files from the desktop window instead of opening a separate file-transfer tool.
-- **Simpler network access**: desktop and file transfer share one TCP port, which suits environments that want fewer firewall openings and SSH public key management.
+- Open **one TCP port** to approved clients for both desktop access and file transfer.
 - **Headless Linux desktops**: pair the Linux server with Xvfb to provide a graphical environment for development or management tools. See [headless deployment](deployments/linux/README.md).
 
 ## Platform support
@@ -62,7 +62,7 @@ Linux supports X11 and Wayland (native protocols on Hyprland/wlroots and xdg-des
 
 ## Quick start
 
-Server packages include the binaries and deployment scripts; Go, Node.js, and compilers are not required. Installers generate a host key and a long connection password for the `vncuser` account.
+Server packages include the binaries and deployment scripts. You do not need Go, Node.js or a compiler. A fresh install generates an SSH host key and one connection password. Both the standalone Viewer and JumpServer use the fixed SVNC username `vncuser` and the full connection password. No client key or separate VNC password is required.
 
 The Viewer is available in English and Simplified Chinese; the Windows server management window still uses Chinese labels, shown with English translations here.
 
@@ -86,13 +86,13 @@ The server only needs TCP `5922` reachable from the Viewer by default. The inter
 #### Windows: run the installer
 
 1. Run `jumpvnc-server-windows-amd64-setup.exe` and approve the elevation prompt. The installer prepares the Visual C++ runtime, initializes the configuration, registers the `JumpVNC` system service, and adds the firewall rule.
-2. Open **JumpVNC Server → 设置 → JumpServer 接入** and copy the generated connection password. If **设置** is missing, right-click the tray icon, choose **以管理员身份管理** (Manage as administrator) and approve the Windows prompt.
-3. On the JumpServer asset, enable **SVNC** (default port 5922). Add a **Password** account with username `vncuser`, paste the full password and grant this account to the intended users.
-4. For a standalone Viewer, choose **SVNC**, enter the same address, port and connection password, and verify the SSH host fingerprint on first connection.
+2. Open **JumpVNC Server** from the Start menu. If **设置** (Settings) is missing, right-click the tray icon, choose **以管理员身份管理** (Manage as administrator) and approve the prompt.
+3. Open **设置 → JumpServer 接入** to find the server address, port and username. Click **复制连接密码** (Copy connection password). Use this password for the standalone Viewer as well.
+4. Find the host key fingerprint under **设置 → 高级设置 → SSH 连接** (Settings → Advanced settings → SSH connection). **复制连接信息** (Copy connection info) copies the connection details and fingerprint only. Copy the password separately.
 
-To rotate the password, change **高级设置 → 连接密码** on the Server, then update the JumpServer account and any standalone Viewer using it.
+The default file directory is `JumpVNC Files` under Public Documents.
 
-The `JumpVNC Server` service starts with Windows. Closing the management window, quitting the tray app, signing out, or switching users does not stop SSH or SFTP access. When the physical console session changes, the previous desktop connection ends and the server starts a capture process for the current console; reconnect in the Viewer to see the current sign-in screen or authorized desktop. Running the installer again upgrades in place and keeps the host identity. Upgrading the stock key-based setup creates a connection password for the new account configuration. Uninstalling removes the service and firewall rule but keeps user configuration and files.
+The `JumpVNC` service starts with Windows. Closing the management window, quitting the tray app, signing out, or switching users does not stop SSH or SFTP access. When the physical console session changes, the previous desktop connection ends and the server starts a capture process for the current console. Reconnect in the Viewer to see the current sign-in screen or authorized desktop. Uninstalling removes the service and firewall rule but keeps user configuration and files.
 
 #### Windows sign-in
 
@@ -108,22 +108,52 @@ cd jumpvnc-server-linux-amd64
 bash install.sh
 ```
 
-The script runs as the current desktop user, requests sudo when needed, installs the program, prepares runtime libraries, generates keys and a password, and configures desktop login autostart. It prints the connection details and the private key path at the end. Re-run the script from a newer package to upgrade; existing configuration and credentials are kept. To install before a graphical session is available, run `bash install.sh --no-start`; the server starts at the next X11 login.
+The script requests sudo when needed, installs runtime libraries and configures autostart at desktop login. It lists the server addresses, port, username and path to the connection password file. As the desktop user who ran the installer, open `connection-password.txt` at the printed path and copy the entire line. Run `bash /opt/jumpvnc/install.sh --info` to see the connection details and file path again.
+
+If no graphical session is available, run `bash install.sh --no-start`. The service starts at the next X11 login. Before connecting, run the following command on the server as the desktop user to see the SSH host fingerprint.
+
+```bash
+ssh-keygen -E sha256 -lf "/var/lib/jumpvnc/$(id -un)/ssh_host_ed25519_key.pub"
+```
 
 Server packages are built on Debian 13 for amd64 and arm64. Other distributions need a compatible glibc, FFmpeg, and X11 runtime. See the [Linux installation guide](docs/linux-install.md) for service management and configuration, and [headless deployment](deployments/linux/README.md) for Xvfb desktops.
 
 ### 3. Connect and transfer files
 
-1. Open the Viewer. On macOS, open the DMG for your chip and drag JumpVNC into Applications. On Windows, run the setup program. On Linux, extract `jumpvnc-viewer-linux-<arch>.tar.gz` and run `sh install.sh` as a regular user, or install the included `.deb` or `.rpm`, then open JumpVNC from the application menu. Windows requires Microsoft Edge WebView2 Runtime; Linux requires GTK 3 and WebKitGTK. See [Viewer installation](client/README.md#安装) for package details.
-2. Add an SVNC connection using the server address, port (default 5922), and username `vncuser`.
-3. Verify the SSH host fingerprint and enter the full **connection password**. The Windows Server exposes it under **设置 → JumpServer 接入 → 复制连接密码**. On Linux the protected credential file is `connection-password.txt`.
-4. On a locked Windows desktop, enter your Windows credentials on the remote sign-in screen.
-5. After the desktop opens, click **File transfer** in the title bar to browse remote directories. Drag files from your computer into the panel to upload, or select a file and download it. File management requires SFTP to be enabled on the server.
-6. Use **Settings** to switch between **Sharp** and **Video** modes. While the window is active, the text clipboard syncs in both directions automatically.
+On macOS, open the DMG for your chip and drag JumpVNC into Applications. On Windows, run the setup program. On Linux, extract `jumpvnc-viewer-linux-<arch>.tar.gz` and run `sh install.sh` as a regular user, or install the included `.deb` or `.rpm`, then open JumpVNC from the application menu. Windows requires Microsoft Edge WebView2 Runtime; Linux requires GTK 3 and WebKitGTK. See [Viewer installation](client/README.md#安装) for package details.
+
+#### Standalone Viewer
+
+1. Add a connection, select **SVNC** and enter a connection name, a reachable server address and the configured port (default `5922`). Leave **Advanced settings → SSH username** set to `vncuser`.
+2. Click **Save connection**, double-click the saved connection and enter the full connection password when prompted. On Windows and macOS, you can also enter the password when adding the connection and select **Save connection password**.
+3. On first connection, compare the SSH host fingerprint shown in the Viewer with the one on the server. Trust the host only if they match.
+
+#### Through JumpServer
+
+1. Enable **SVNC** on the asset. Use the server address reachable from JumpServer and the configured port (default `5922`).
+2. Add one **Password** account with username `vncuser` and the full connection password. Grant users access to that account. They can then select it when connecting from the asset list.
+
+#### After connecting
+
+- On a locked Windows desktop, enter your Windows credentials on the remote sign-in screen.
+- After the desktop opens, click **File transfer** in the title bar to browse remote directories. Drag files from your computer into the panel to upload, or select a file and download it. File management requires SFTP to be enabled on the server.
+- Use **Settings** to switch between **Sharp** and **Video** modes. While the window is active, the text clipboard syncs in both directions automatically.
 
 On the Windows console, right-click the JumpVNC tray icon and choose **远程连接** (Remote connections) to see source addresses and connection durations and to disconnect selected or all desktop sessions. For an installed service, only the elevated management window shows **设置** (Settings).
 
-See the [Viewer guide](client/README.md) for more operations. For existing VNC viewers, see [SSH tunnel compatibility](docs/protocol.md#71-ssh-本地转发).
+See the [Viewer guide](client/README.md) for more operations. For legacy deployments using a public key and a separate VNC password, see [SSH tunnel compatibility](docs/protocol.md#71-ssh-本地转发).
+
+### Upgrades and password changes
+
+Run the new Windows installer or run `bash install.sh` from the new Linux package as the original desktop user. The installer keeps the existing host key.
+
+- Single-password installations keep the current password.
+- For a standard legacy key-based installation, setup backs up the configuration to `service.yaml.before-password` on Windows or `config.yaml.before-password` on Linux and switches to a single password. Retrieve the connection password as described above.
+- If setup flags a custom configuration, review its authentication settings and desktop backend before proceeding.
+
+On Windows, open **设置 → 高级设置 → 连接密码** (Settings → Advanced settings → Connection password), enter a new password and click **保存并应用** (Save and apply). On Linux, edit the file listed by `--info`, keep its permissions at `0600` and run `systemctl --user restart jumpvnc.service`. Use at least 8 characters, up to 1024 UTF-8 bytes, with no control characters.
+
+After migration or a password change, set the new password for `vncuser` on the JumpServer asset and verify that users have access to this password account. In the standalone Viewer, choose **… → Edit connection** to update a saved password or enter the new password the next time you connect.
 
 ### Remote audio (Windows)
 

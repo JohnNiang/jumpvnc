@@ -31,7 +31,7 @@ func (m *Manager) activateWindow() {
 		m.showWindow()
 	}
 	m.selected = 0
-	m.viewer.front = nil
+	m.setFront(nil)
 	m.window.Invalidate()
 	m.window.Show()
 	m.window.Focus()

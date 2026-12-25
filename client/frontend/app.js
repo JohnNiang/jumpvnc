@@ -1,4 +1,4 @@
-import { bindConnectionForm, syncTransport, setProfile, profileFromForm, desktopEndpoint } from './transport.js';
+import { bindConnectionForm, syncTransport, setProfile, profileFromForm, connectionAttempt, desktopEndpoint } from './transport.js';
 import { missingCredentials, promptCredentials, cancelCredentials, profileToSave } from './auth.js';
 import RFB from '@novnc/novnc';
 import { encodings } from './node_modules/@novnc/novnc/core/encodings.js';
@@ -10,13 +10,19 @@ import { measureRFB } from './rfb-performance.js';
 import { nativeRFB } from './native-rfb.js';
 import { audioRFB } from './system-audio.js';
 import { soundControls } from './sound-controls.js';
+import { floatingToolbar } from './floating-toolbar.js';
+import { displayControls } from './display-controls.js';
+import { unlockControls } from './windows-unlock.js';
 import { videoRFB } from './video-rfb.js';
-import { fileLocationPath, fileLocationNote, fileActions, bindFileDrop } from './file-location.js';
+import { backgroundFiles, fileLocationPath, fileLocationInfo, fileActions, bindFileDrop } from './file-location.js';
 import { automaticClipboard, cursorPreference, displayPreference, writePreference } from './preferences.js';
 import { clipboardSync } from './clipboard.js';
 import { desktopDisconnectMessage, desktopDisconnectState } from './windows-recovery.js';
-import { getLocale, initializeI18n, t } from './i18n.js';
+import { fileList } from './file-list.js';
+import { fileTransfers } from './file-transfer.js';
+import { initializeI18n, t } from './i18n.js';
 import { errorText as errorMessage } from './backend-messages.js';
+import { autoReconnect, reconnectProfile } from './auto-reconnect.js';
 
 initializeI18n();
 installH264AccessUnits(H264Parser);
@@ -28,15 +34,38 @@ const form = $('connect-form');
 bindConnectionForm(form, showConnectionError);
 const filesPanel = $('files-panel');
 const list = $('file-list');
-const selectAllFiles = $('select-all-files');
+const uploadOptions = $('upload-options');
+const uploadMenu = $('upload-menu');
 const diagnostics = $('session-diagnostics');
-const controls = $('control-center');
-const soundDialog = $('sound-dialog');
-const setSoundDesktop = soundControls($('sound-toggle'), soundDialog);
+const display = displayControls($);
+const unlock = unlockControls($, call, () => {
+  display.stopPan();
+  showPanel(null);
+}, (paused, id) => {
+  clipboard?.pause(paused);
+  if (paused) call('ProtectUnlockClipboard', id).catch(() => {});
+});
+const toolbar = floatingToolbar($, unlock, display.focus);
+const setSoundDesktop = soundControls($('sound-toggle'), $('sound-controls'));
+const confirmDisconnect = $('disconnect-confirm');
 
 let client;
+let foreground = false;
+let foregroundRevision = 0;
+window.mygo.on('desktop-foreground', active => {
+  if (foreground === active) return;
+  foreground = active;
+  if (!active) {
+    toolbar.close();
+    cancelPaste();
+  }
+  foregroundRevision++;
+  client?.setForeground(active);
+  unlock.setForeground(active);
+});
+
 let connected = false;
-let filesAvailable = false;
+const fileService = backgroundFiles(id => call('OpenFiles', id), showFileService);
 let connecting = false;
 let disconnecting = false;
 let savedProfile;
@@ -50,17 +79,28 @@ let savingConnection = false;
 let editingSnapshot;
 let directory = '/';
 let fileLocation;
-let entries = [];
 let listRequest = 0;
 let connectionRevision = 0;
-let transferring = false;
-let uploadID;
 let pendingDrop;
+let pendingPaste;
 let stopPerformance;
 let activePanel = null;
 let serverName = '';
 let clipboard;
 let clipboardTimer;
+
+const reconnect = autoReconnect({
+  progress: info => status(info.seconds ? t('viewer.status.reconnectIn', info) : t('viewer.status.reconnecting', info)),
+  open: profile => call('Reconnect', profile),
+  attach: attachDesktop,
+  timeout: profile => disconnect('', '', { profile, timedOut: true }),
+  failed(reason, detail) {
+    if (reason === 'exhausted') return disconnect(t('viewer.status.reconnectFailed', detail));
+    if (reason === 'hostKey') return disconnect(t('viewer.status.hostChanged'));
+    if (reason === 'auth') return disconnect(t('viewer.status.reauth'));
+    return disconnect(errorMessage(detail));
+  },
+});
 
 function clipboardStatus(message, failed = false) {
   $('clipboard-status').textContent = message;
@@ -87,7 +127,29 @@ function startClipboard(rfb, id) {
     report: clipboardStatus,
   });
   rfb.commandAsControl = /Mac|iPhone|iPad/.test(navigator.platform);
-  rfb.beforePaste = () => sync.sync(true);
+  rfb.beforePaste = async plain => {
+    const revision = foregroundRevision;
+    const current = () => clipboard === sync && foreground && foregroundRevision === revision &&
+      connected && !rfb.viewOnly && !document.querySelector('dialog[open]');
+    if (!current()) return true;
+    if (!plain && !canSyncClipboard()) return false;
+    const discard = token => call('CancelClipboardFiles', id, token).catch(() => {});
+    try {
+      return await sync.paste(includeText => call('PasteClipboard', id, includeText, plain), current, selection => {
+        if (transfers.busy || !fileService.ready) {
+          discard(selection.id);
+          throw new Error(t('viewer.files.pasteBusy'));
+        }
+        previewPaste(id, selection);
+      }, discard);
+    } catch (error) {
+      if (current()) {
+        if (fileService.available && !fileService.ready) showPanel('files');
+        else window.alert(errorMessage(error));
+      }
+      return true;
+    }
+  };
   rfb.onClipboardError = clipboardError;
   async function tick() {
     if (clipboard !== sync) return;
@@ -107,12 +169,13 @@ function syncClipboardMode() {
 }
 
 function showPanel(name) {
+  if (name !== 'files') cancelPaste();
+  if (!name && filesPanel.contains(document.activeElement)) display.focus();
   activePanel = name;
+  showUploadMenu(null);
   filesPanel.hidden = name !== 'files';
-  $('settings-panel').hidden = name !== 'settings';
   syncTabFiles();
-  $('settings-toggle').setAttribute('aria-expanded', String(name === 'settings'));
-  if (name === 'files' && connected && filesAvailable) readDirectory(directory);
+  if (name === 'files' && connected && fileService.ready) readDirectory(directory);
 }
 
 let qualityKey = '';
@@ -131,7 +194,8 @@ function showVideoTarget(sample) {
   $('quality-settings').textContent = note;
   $('quality-settings').hidden = !note;
   $('diag-video-target').parentElement.hidden = !target;
-  $('diag-video-target').textContent = target ? target.mbps + ' Mbps · ' + target.fps + ' fps' : '—';
+  $('info-target').parentElement.hidden = !target;
+  $('info-target').textContent = $('diag-video-target').textContent = target ? target.mbps + ' Mbps · ' + target.fps + ' fps' : '—';
 }
 
 function selectQuality(save = false) {
@@ -140,6 +204,7 @@ function selectQuality(save = false) {
   adaptiveQuality = new AdaptiveQuality();
   if (client) applyQuality(client, pref.name, pref.fps);
   showVideoTarget(null);
+  toolbar.refresh();
   if (save && qualityKey) {
     try { localStorage.setItem(qualityKey, JSON.stringify(pref)); } catch { /* Session preference still applies. */ }
   }
@@ -193,9 +258,13 @@ function startPerformance(rfb, id, transport) {
   let timer;
   stopPerformance = () => { stopped = true; clearTimeout(timer); };
   const active = () => !stopped && client === rfb && connected;
+  let lastRevision = foregroundRevision;
   const millis = (value) => value === null ? '—' : value.toFixed(2) + ' ms';
   async function tick() {
     if (!active()) return;
+    // Only feed complete foreground sampling windows into adaptive quality.
+    const canAdapt = foreground && lastRevision === foregroundRevision;
+    lastRevision = foregroundRevision;
     const sample = rfb.performanceSnapshot();
     if (sample) {
       $('diag-encoding').textContent = sample.encodings.length
@@ -237,7 +306,7 @@ function startPerformance(rfb, id, transport) {
     } finally {
       if (active()) {
         const name = $('quality-profile').value, fps = Number($('frame-rate').value);
-        if (sample && name !== 'sharp' && (name === 'auto' || !fps) &&
+        if (canAdapt && lastRevision === foregroundRevision && sample && name !== 'sharp' && (name === 'auto' || !fps) &&
             adaptiveQuality.update(sample, rttMillis, receiveMbps, rfb.videoMbps, rfb.videoFps)) {
           applyQuality(rfb, name, fps, adaptiveQuality.tier);
         }
@@ -257,7 +326,7 @@ function startPerformance(rfb, id, transport) {
         $('overlay-receive').textContent = value;
         $('overlay-rate-unit').textContent = unit ? unit + ' ' : '';
         $('overlay-rtt').textContent = rtt;
-        $('diag-resolution').textContent = $('overlay-resolution').textContent = sample?.width && sample.height ? sample.width + '×' + sample.height : '—';
+        $('info-resolution').textContent = $('diag-resolution').textContent = $('overlay-resolution').textContent = sample?.width && sample.height ? sample.width + '×' + sample.height : '—';
         overlay.hidden = !$('overlay-enabled').checked;
         timer = setTimeout(tick, 1000);
       }
@@ -280,56 +349,82 @@ function showConnectionError(message, detail = '') {
 }
 
 function syncTabFiles() {
-  window.mygo.call('Manager.SetTabFiles', connected && filesAvailable, activePanel === 'files', transferring).catch(console.error);
+  const button = $('files-toggle');
+  button.hidden = !connected || !fileService.available;
+  button.setAttribute('aria-expanded', String(activePanel === 'files'));
+  button.classList.toggle('transferring', transfers.busy);
+  window.mygo.call('Manager.SetTabFiles', connected && fileService.available, activePanel === 'files', transfers.busy).catch(console.error);
 }
 
 function syncControls() {
   $('connect').disabled = !profileReady || savingConnection || connecting || connected || disconnecting;
   $('connect').textContent = connecting ? t('common.connecting') : t('common.connect');
   $('state-actions').hidden = !profileReady || savingConnection || connecting || connected || disconnecting;
+  $('cancel-reconnect').hidden = !reconnect.active;
+  $('cancel-reconnect').disabled = disconnecting;
   $('disconnect').hidden = !connected && !connecting;
   $('disconnect').disabled = disconnecting;
-  $('refresh').disabled = !connected || !filesAvailable;
-  const count = list.querySelectorAll('input:checked').length;
-  const total = list.querySelectorAll('input').length;
-  const actions = fileActions(fileLocation, connected && filesAvailable && !transferring, count);
-  selectAllFiles.checked = count > 0 && count === total;
-  selectAllFiles.indeterminate = count > 0 && count < total;
-  selectAllFiles.disabled = total === 0;
-  selectAllFiles.hidden = fileLocation?.permissions?.download === false;
-  $('upload').disabled = !actions.upload;
-  $('download').disabled = !actions.download;
-  $('download').textContent = count > 1 ? t('viewer.files.downloadCount', { count }) : t('viewer.files.download');
-  $('mkdir').disabled = !actions.upload;
+  $('refresh').disabled = !connected || !fileService.ready;
+  syncFileActions();
   syncTabFiles();
   $('clipboard-toggle').disabled = !connected;
   $('send-secure-attention').disabled = !connected;
-  $('settings-offline').hidden = connected || connecting;
-  $('drop-label').textContent = connected && !filesAvailable ? t('viewer.files.unavailable')
-    : transferring ? t('viewer.files.transferring') : t('viewer.files.dropHere');
+  toolbar.setConnected(connected);
 }
 
-function listMessage(message) {
-  const text = document.createElement('p');
-  text.className = 'list-message';
-  text.textContent = message;
-  list.replaceChildren(text);
+function syncFileActions() {
+  const count = files.selected.length;
+  const ready = files.ready || fileLocation?.permissions?.list === false;
+  const actions = fileActions(fileLocation, connected && fileService.ready && ready && !transfers.busy, count);
+  $('paste-confirm').disabled = !pendingPaste || !actions.upload;
+  $('upload').disabled = !!pendingPaste || !actions.upload;
+  uploadOptions.disabled = $('upload').disabled;
+  if ($('upload').disabled) showUploadMenu(null);
+  $('download').disabled = !!pendingPaste || !actions.download;
+  $('download-label').textContent = count ? t('viewer.files.downloadCount', { count }) : t('viewer.files.download');
+  $('mkdir').disabled = !actions.upload;
+  $('drop-target').hidden = !!pendingPaste || !actions.upload;
 }
+
+function showFileService(state, location) {
+  const service = $('file-service');
+  const noList = location?.permissions?.list === false;
+  const blocked = noList && !location.permissions.upload;
+  service.hidden = fileService.ready && !blocked;
+  service.classList.toggle('loading', state === 'loading');
+  $('refresh').hidden = !fileService.ready || noList;
+  $('download').hidden = noList;
+  $('mkdir').hidden = noList;
+  filesPanel.querySelector('.list-head').hidden = noList;
+  $('file-search-bar').hidden = noList;
+  list.hidden = noList;
+  $('retry-files').hidden = state !== 'failed' && state !== 'timeout';
+  if (!fileService.ready || blocked) {
+    const messages = {
+      loading: t('viewer.files.loadingService'),
+      denied: t('viewer.files.serviceDenied'),
+      timeout: t('viewer.files.serviceTimeout'),
+      failed: t('viewer.files.serviceFailed'),
+    };
+    $('file-service-message').textContent = blocked ? messages.denied : messages[state];
+  }
+  fileLocation = location;
+  updateFileLocation();
+  syncControls();
+  if (fileService.ready && activePanel === 'files') readDirectory(directory);
+}
+
+$('retry-files').addEventListener('click', fileService.retry);
 
 function showFilesOffline() {
   directory = '/';
-  entries = [];
   listRequest++;
   $('breadcrumbs').textContent = '/';
   fileLocation = undefined;
   $('file-location').hidden = true;
-  listMessage(t('viewer.files.offline'));
-  $('transfer-area').hidden = true;
+  list.removeAttribute('aria-busy');
+  files.reset(t('viewer.files.offline'));
   syncControls();
-}
-
-function connectOptions() {
-  return profileFromForm(form);
 }
 
 function applySavedServer(server) {
@@ -339,20 +434,18 @@ function applySavedServer(server) {
   savedProfile = server.profile;
   serverName = server.name;
   document.title = serverName + ' · JumpVNC';
-  setProfile(form, server.profile, rejectedVNCRevision);
-  $('stored-row').hidden = server.profile.transport === 'subsystem' || !server.profile.storedPassword;
+  setProfile(form, server.profile);
   $('state-endpoint').textContent = desktopEndpoint(server.profile);
 }
 
-async function saveProfile(profile) {
-  const server = await call('SaveProfile', profileToSave(profile));
+async function saveProfile(profile, values) {
+  const server = await call('SaveProfile', values ? profileToSave(profile, values, savedProfile) : profile);
   applySavedServer(server);
-  return server;
 }
 
 function showConnectionForm() {
   showConnectionError('');
-  editingSnapshot = connectOptions();
+  editingSnapshot = profileFromForm(form);
   syncControls();
   $('connection-dialog').showModal();
 }
@@ -363,20 +456,10 @@ function cancelConnectionForm() {
   $('connection-dialog').close();
 }
 
-function updateCredentialFields(profile) {
-  const user = profile.transport === 'forward' ? form.elements.sshUser : form.elements.user;
-  user.value = profile.user;
-  form.elements.vncPassword.value = profile.vncPassword || '';
-  form.elements.sshPassword.value = profile.sshPassword || '';
-  form.elements.vncUsername.value = profile.vncUsername || '';
-  form.elements.storedPassword.checked = profile.storedPassword;
-  form.elements.storedSSHPassword.checked = profile.storedSSHPassword;
-}
-
-function promptDesktopCredentials(profile, fields) {
+function promptDesktopCredentials(profile, fields, message = '') {
   const rejected = savedProfile.storedPassword && rejectedVNCRevision === (savedProfile.passwordRef || '');
-  const message = fields.includes('vncPassword') && rejected ? t('viewer.status.previousAuthFailed') : '';
-  return promptCredentials(profile, fields, message, saveProfile);
+  if (!message && fields.includes('vncPassword') && rejected) message = t('viewer.status.previousAuthFailed');
+  return promptCredentials(profile, fields, message, fromJumpServer || fromJumpServerFile ? null : saveProfile);
 }
 
 async function connect({ reloadSaved = false } = {}) {
@@ -406,14 +489,13 @@ async function connect({ reloadSaved = false } = {}) {
       editingSnapshot = undefined;
       $('connection-dialog').close();
     }
-    profile = connectOptions();
+    profile = connectionAttempt(form, savedProfile, rejectedVNCRevision);
     $('state-endpoint').textContent = desktopEndpoint(profile);
     showPanel(null);
     status(profile.transport === 'subsystem' ? t('viewer.status.connectingSvnc') : t('viewer.status.connectingVnc'));
     const missing = fromJumpServer ? [] : missingCredentials(profile);
     if (missing.length) {
       if (!await promptDesktopCredentials(profile, missing)) { await disconnect(); return; }
-      updateCredentialFields(profile);
     }
     let connection;
     const confirmedHosts = new Set();
@@ -421,8 +503,7 @@ async function connect({ reloadSaved = false } = {}) {
       connection = await call('Connect', profile);
       if (disconnecting || !connecting || revision !== connectionRevision) return;
       if (connection.auth) {
-        if (!await promptCredentials(profile, connection.auth.fields, connection.auth.message, saveProfile)) { await disconnect(); return; }
-        updateCredentialFields(profile);
+        if (!await promptDesktopCredentials(profile, connection.auth.fields, connection.auth.message)) { await disconnect(); return; }
         continue;
       }
       if (!connection.hostKey) break;
@@ -452,12 +533,13 @@ async function connect({ reloadSaved = false } = {}) {
 function attachDesktop(profile, connection) {
   const screen = $('vnc-screen');
   screen.hidden = false;
-  status(t('viewer.status.connectingDesktop'));
+  if (!reconnect.active) status(t('viewer.status.connectingDesktop'));
   const rfb = new MeasuredRFB(screen, connection.url, {
     shared: true,
     credentials: connection.password ? { username: profile.vncUsername, password: connection.password } : {},
   });
   client = rfb;
+  rfb.setForeground(foreground);
   const current = () => client === rfb;
   let desktopName = '';
   const updateEndpoint = () => {
@@ -487,21 +569,19 @@ function attachDesktop(profile, connection) {
   });
   const showDesktop = () => {
     if (!current()) return;
+    const reconnecting = reconnect.active;
+    reconnect.stop();
     rfb.viewOnly = false;
-    filesAvailable = connection.files;
-    fileLocation = connection.fileLocation;
-    updateFileLocation();
     screen.hidden = false;
     connecting = false;
     connected = true;
     updateEndpoint();
     $('connection-view').hidden = true;
-    form.elements.vncPassword.value = '';
-    form.elements.sshPassword.value = '';
+    display.attach(rfb);
     status(t('viewer.status.connected'));
-    rfb.focus();
-    syncControls();
-    listMessage(filesAvailable ? t('viewer.files.offlineAfterConnect') : t('viewer.files.unavailableDesktop'));
+    display.focus();
+    if (connection.files) fileService.connect(connection.id);
+    else syncControls();
     const previous = savedProfile;
     if (profile.identity && profile.identity !== previous.identity) {
       const { host, port, user, transport, jump, identity, knownHosts, hostKeyAlias, vncHost, vncPort, vncUsername } = profile;
@@ -515,12 +595,11 @@ function attachDesktop(profile, connection) {
     startPerformance(rfb, connection.id, profile.transport);
     startClipboard(rfb, connection.id);
     setSoundDesktop(rfb);
+    unlock.connect(connection.id, { transport: profile.transport, fromJumpServer, fromJumpServerFile, reconnecting });
   };
   rfb.addEventListener('securityfailure', () => {
     if (!current()) return;
     if (savedProfile.storedPassword) rejectedVNCRevision = savedProfile.passwordRef || '';
-    form.elements.vncPassword.value = '';
-    form.elements.storedPassword.checked = false;
     disconnect(t('viewer.status.vncAuthFailed'));
   });
   rfb.addEventListener('credentialsrequired', async ({ detail }) => {
@@ -529,12 +608,12 @@ function attachDesktop(profile, connection) {
       rfb.sendCredentials({ password: connection.password });
       return;
     }
+    if (reconnect.active) return disconnect(t('viewer.status.reauth'));
     const fields = detail.types.map(type => ({ username: 'vncUsername', password: 'vncPassword' })[type]).filter(Boolean);
     if (!fields.length) { await disconnect(t('viewer.status.unsupportedAuth')); return; }
     const accepted = await promptDesktopCredentials(profile, fields);
     if (client !== rfb) return;
     if (!accepted) { await disconnect(); return; }
-    updateCredentialFields(profile);
     const credentials = {};
     if (fields.includes('vncUsername')) credentials.username = profile.vncUsername;
     if (fields.includes('vncPassword')) credentials.password = profile.vncPassword;
@@ -542,19 +621,23 @@ function attachDesktop(profile, connection) {
   });
   rfb.addEventListener('disconnect', (event) => {
     if (!current()) return;
-    disconnect(desktopDisconnectMessage(connected, event.detail.clean, rfb.failureReason), rfb.failureReason);
+    const target = reconnect.active ? profile : reconnectProfile(profile, { connected, fromJumpServer, fromJumpServerFile });
+    disconnect(desktopDisconnectMessage(connected, event.detail.clean, rfb.failureReason), rfb.failureReason, { profile: target });
   });
   rfb.addEventListener('connect', showDesktop, { once: true });
 }
 
 function resetDesktop(message = '', detail = '') {
+  toolbar.setConnected(false);
+  if (confirmDisconnect.open) confirmDisconnect.close('cancel');
+  unlock.reset();
+  display.attach(null);
   const state = desktopDisconnectState({ connected, fromJumpServer, fromJumpServerFile, message });
   setSoundDesktop(undefined);
   connecting = false;
   connected = false;
-  filesAvailable = false;
-  transferring = false;
-  uploadID = undefined;
+  fileService.reset();
+  transfers.reset();
   showPanel(null);
   resetPerformance();
   stopClipboard();
@@ -581,17 +664,34 @@ function resetDesktop(message = '', detail = '') {
   showConnectionError(state.error, detail);
 }
 
-async function disconnect(message = '', detail = '') {
+async function disconnect(message = '', detail = '', { profile, timedOut, manual } = {}) {
   if (disconnecting) return;
   disconnecting = true;
   connectionRevision++;
+  const pending = profile ? undefined : reconnect.stop();
+  if (manual && connected) {
+    $('disconnect').disabled = true;
+    if (!await unlock.beforeDisconnect()) message = t('viewer.unlock.lockUnconfirmed');
+  }
   resetDesktop(message, detail);
+  let retry = false;
   try {
-    await call('Disconnect');
+    // A cancelled dial can still finish in Go. Close its bridge before
+    // enabling manual connections, even if it has not attached to noVNC.
+    if (pending) await pending.catch(() => {});
+    const networkLost = await call('Disconnect');
+    retry = profile && (networkLost || timedOut);
   } catch (err) {
     showConnectionError(errorMessage(err));
   } finally {
     disconnecting = false;
+    if (retry) {
+      connecting = true;
+      showConnectionError('');
+      reconnect.schedule(profile);
+    } else {
+      reconnect.stop();
+    }
     syncControls();
   }
 }
@@ -608,11 +708,21 @@ function join(directory, name) {
 }
 
 function updateFileLocation() {
-  const showUpload = filesAvailable && fileLocation?.permissions?.upload !== false;
-  $('file-location').hidden = !showUpload;
-  filesPanel.querySelector('.drop-target').hidden = !showUpload;
-  $('file-location-path').textContent = fileLocationPath(fileLocation, directory) || t('viewer.files.serverPath');
-  $('file-location-note').textContent = fileLocationNote(fileLocation);
+  $('file-location').hidden = !fileService.ready;
+  const noList = fileLocation?.permissions?.list === false;
+  $('breadcrumbs').hidden = directory === '/' || noList;
+  const { access, label, note, limit } = fileLocationInfo(fileLocation, !!pendingPaste);
+  $('file-location').dataset.access = access;
+  $('file-access').hidden = !label;
+  $('file-access-label').textContent = label;
+  $('file-location').title = noList ? '' : note;
+  $('file-location-path').textContent = fileLocationPath(fileLocation, directory) ||
+    (pendingPaste ? directory : t('viewer.files.serverPath'));
+  $('paste-limit').textContent = limit ? t('viewer.files.uploadLimit') + ' ' + limit : '';
+  $('file-upload-limit').hidden = !limit;
+  $('file-upload-size').textContent = limit;
+  $('file-location-note').hidden = !noList;
+  $('file-location-note').textContent = noList ? note : '';
 }
 
 function renderBreadcrumbs() {
@@ -639,147 +749,95 @@ function renderBreadcrumbs() {
 
 // WebKit can activate a file checkbox on right-click when the native menu is suppressed.
 filesPanel.addEventListener('auxclick', event => event.preventDefault());
-selectAllFiles.addEventListener('change', () => {
-  for (const box of list.querySelectorAll('input')) box.checked = selectAllFiles.checked;
-  syncControls();
-});
-list.addEventListener('change', syncControls);
 
-function renderFiles() {
-  list.replaceChildren();
-  if (!entries.length) {
-    listMessage(t('viewer.files.empty'));
-    return;
-  }
-  for (const entry of entries) {
-    const selectable = entry.regular && fileLocation?.permissions?.download !== false;
-    const row = document.createElement(entry.dir ? 'button' : selectable ? 'label' : 'div');
-    row.className = 'file-row';
-    row.title = entry.name;
-    const main = document.createElement('span');
-    main.className = 'file-main';
-    if (selectable) {
-      const box = document.createElement('input');
-      box.type = 'checkbox';
-      box.value = entry.name;
-      main.append(box);
-      row.addEventListener('dblclick', () => download([entry.name]));
-    } else {
-      const icon = document.createElement('span');
-      icon.className = 'file-icon' + (entry.dir ? ' folder' : '');
-      icon.setAttribute('aria-hidden', 'true');
-      main.append(icon);
-    }
-    const name = document.createElement('span');
-    name.className = 'file-name';
-    name.textContent = entry.name;
-    main.append(name);
-    const size = document.createElement('span');
-    size.className = 'file-size';
-    size.textContent = entry.dir ? '—' : formatSize(entry.size);
-    row.append(main, size);
-    if (entry.dir) {
-      row.type = 'button';
-      row.addEventListener('click', () => readDirectory(join(directory, entry.name)));
-    }
-    list.append(row);
-  }
-}
+const files = fileList($, {
+  open: name => readDirectory(join(directory, name)),
+  download, formatSize, changed: syncFileActions,
+});
 
 async function readDirectory(target) {
-  if (!connected) return;
+  if (!connected || !fileService.ready || fileLocation?.permissions?.list === false) return;
   const request = ++listRequest;
-  listMessage(t('viewer.files.reading'));
-  syncControls();
+  const changedDirectory = directory !== target;
+  directory = target;
+  updateFileLocation();
+  renderBreadcrumbs();
+  list.setAttribute('aria-busy', 'true');
+  files.reset(t('viewer.files.reading'), changedDirectory);
+  syncFileActions();
   try {
-    const next = await call('List', target);
-    if (request !== listRequest) return;
-    directory = target;
-    updateFileLocation();
-    entries = next;
-    renderBreadcrumbs();
-    renderFiles();
-    syncControls();
+    const entries = await call('List', target);
+    if (request === listRequest) files.show(entries, !pendingPaste && fileLocation?.permissions?.download !== false);
   } catch (err) {
-    if (request === listRequest) {
-      listMessage(errorMessage(err));
-    }
-  }
-}
-
-function transferMessage(text, error = false) {
-  uploadID = undefined;
-  $('cancel-upload').hidden = true;
-  $('cancel-upload').disabled = false;
-  $('cancel-upload').textContent = t('viewer.files.cancelUpload');
-  $('transfer-area').hidden = !text;
-  $('transfer-area').classList.toggle('error', error);
-  $('progress').hidden = true;
-  $('transfer-message').textContent = text;
-}
-
-async function transfer(operation, target, refreshAfter) {
-  if (!connected || !filesAvailable || transferring) return;
-  const revision = connectionRevision;
-  transferring = true;
-  syncControls();
-  transferMessage(t('viewer.files.preparing'));
-  try {
-    const message = await operation();
-    if (connectionRevision === revision) transferMessage(message);
-  } catch (err) {
-    if (connectionRevision === revision) transferMessage(errorMessage(err), true);
+    if (request === listRequest) files.reset(errorMessage(err), false);
   } finally {
-    if (connectionRevision === revision) {
-      transferring = false;
-      syncControls();
-      if (refreshAfter && connected && directory === target) readDirectory(target);
-    }
+    if (request === listRequest) list.removeAttribute('aria-busy');
   }
 }
+
+const transfers = fileTransfers($, call, formatSize, syncControls, target => {
+  if (connected && directory === target) readDirectory(target);
+});
+window.mygo.on('transfer-progress', transfers.progress);
 
 function download(names) {
-  if (!names.length || fileLocation?.permissions?.download === false) return;
-  const target = directory;
-  transfer(async () => {
-    const count = await call('Download', names.map(name => join(target, name)), getLocale());
-    if (!count) return '';
-    return count === 1 ? t('viewer.files.downloaded', { name: names[0] }) : t('viewer.files.downloadedCount', { count });
-  }, target, false);
+  if (pendingPaste || !connected || !fileService.ready || !names.length || fileLocation?.permissions?.download === false) return;
+  transfers.start('Download', [names.map(name => join(directory, name))], directory);
 }
 
-async function upload(method, ...args) {
-  const { count, canceled, skipped } = await call(method, ...args, getLocale());
-  if (canceled) return count ? t('viewer.files.uploadStopped', { count }) : t('viewer.files.uploadCanceled');
-  if (skipped) return t('viewer.files.uploadSummary', { uploaded: count, skipped });
-  return count ? t('viewer.files.uploaded', { count }) : '';
-}
-
-$('cancel-upload').addEventListener('click', async () => {
-  if (!uploadID) return;
-  const id = uploadID;
-  const button = $('cancel-upload');
-  button.disabled = true;
-  button.textContent = t('viewer.files.canceling');
-  try {
-    await call('CancelUpload', id);
-  } catch (err) {
-    if (uploadID !== id) return;
-    button.disabled = false;
-    button.textContent = t('viewer.files.cancelUpload');
-    window.alert(errorMessage(err));
+function previewPaste(id, selection) {
+  pendingPaste = { id, token: selection.id };
+  $('paste-count').textContent = t('viewer.files.pasteCount', { count: selection.names.length });
+  const names = document.createDocumentFragment();
+  for (const name of selection.names) {
+    const item = document.createElement('li');
+    item.textContent = name;
+    names.append(item);
   }
-});
+  $('paste-files').replaceChildren(names);
+  $('paste-preview').hidden = false;
+  filesPanel.classList.add('pasting');
+  showPanel('files');
+  updateFileLocation();
+  syncFileActions();
+  $('paste-cancel').focus();
+}
 
-window.mygo.on('transfer-progress', ({ name, done, total, uploadID: id }) => {
-  if (!transferring || !connected) return;
-  uploadID = id;
-  $('cancel-upload').hidden = !id;
-  const progress = $('progress');
-  progress.hidden = false;
-  progress.max = Math.max(1, total);
-  progress.value = done;
-  $('transfer-message').textContent = name + ' · ' + formatSize(done) + ' / ' + formatSize(total);
+function closePaste() {
+  pendingPaste = undefined;
+  $('paste-preview').hidden = true;
+  $('paste-files').replaceChildren();
+  filesPanel.classList.remove('pasting');
+  files.allowDownload(fileLocation?.permissions?.download !== false);
+  updateFileLocation();
+  syncFileActions();
+}
+
+function cancelPaste() {
+  if (!pendingPaste) return;
+  call('CancelClipboardFiles', pendingPaste.id, pendingPaste.token).catch(() => {});
+  closePaste();
+}
+
+$('paste-cancel').addEventListener('click', () => {
+  cancelPaste();
+  display.focus();
+});
+$('paste-confirm').addEventListener('click', () => {
+  if (!pendingPaste || !foreground || $('paste-confirm').disabled) return;
+  const { id, token } = pendingPaste;
+  closePaste();
+  transfers.start('UploadClipboard', [id, token, directory], directory);
+  display.focus();
+});
+// On the desktop, noVNC owns key events. When browsing remote folders, a
+// local input (notably Search) must still handle its own text paste.
+filesPanel.addEventListener('keydown', event => {
+  if (event.isComposing || event.repeat || event.code !== 'KeyV' || event.altKey || event.shiftKey ||
+      !(event.ctrlKey || (client?.commandAsControl && event.metaKey)) ||
+      event.target.matches('input, textarea, [contenteditable]')) return;
+  event.preventDefault();
+  client?.beforePaste?.(true);
 });
 
 bindFileDrop(filesPanel, () => {
@@ -791,7 +849,7 @@ bindFileDrop(filesPanel, () => {
   });
   $('drop-files').replaceChildren(...paths.map((file) => {
     const item = document.createElement('li');
-    item.textContent = file.split(/[\\/]/).pop();
+    item.textContent = file.split(/[\\/]/).filter(Boolean).pop() || file;
     return item;
   }));
   $('drop-dialog').returnValue = '';
@@ -802,7 +860,7 @@ $('drop-dialog').addEventListener('close', () => {
   const drop = pendingDrop;
   pendingDrop = undefined;
   if (!drop || $('upload').disabled || $('drop-dialog').returnValue !== 'upload') return;
-  transfer(() => upload('UploadDrop', drop.paths, drop.target), drop.target, true);
+  transfers.start('UploadDrop', [drop.paths, drop.target], drop.target);
 });
 
 form.addEventListener('submit', event => {
@@ -820,7 +878,7 @@ $('clipboard-copy').addEventListener('click', () => {
   if (connected) clipboard?.receive($('clipboard-text').value, true).catch(clipboardError);
 });
 window.addEventListener('focus', () => clipboard?.sync().catch(clipboardError));
-$('clipboard-dialog').addEventListener('close', () => { if (connected) client?.focus(); });
+$('clipboard-dialog').addEventListener('close', display.focus);
 $('overlay-enabled').addEventListener('change', event => {
   const enabled = event.target.checked;
   $('connection-overlay').hidden = !connected || !enabled;
@@ -831,76 +889,137 @@ $('cursor-mode').addEventListener('change', event => {
   const mode = event.target.value;
   if (client) client.cursorMode = mode;
   writePreference('cursorMode', mode);
+  toolbar.refresh();
 });
 window.addEventListener('storage', event => {
   if (event.key === 'sshvnc.autoClipboard') syncClipboardMode();
   if (event.key === 'sshvnc.cursorMode') {
     $('cursor-mode').value = cursorPreference();
     if (client) client.cursorMode = $('cursor-mode').value;
+    toolbar.refresh();
   }
 });
+function toggleFilePanel() {
+  if (!connected || !fileService.available) return;
+  showPanel(activePanel === 'files' ? null : 'files');
+  display.focus();
+}
+$('files-toggle').addEventListener('click', toggleFilePanel);
 window.mygo.on('toggle-file-transfer', () => {
-  if (!connected || !filesAvailable) return;
-  if (soundDialog.open) soundDialog.close();
+  if (!foreground) return;
+  toolbar.close();
   if (diagnostics.open) diagnostics.close();
-  if (controls.open) controls.close();
-  if (!document.querySelector('dialog[open]')) showPanel(activePanel === 'files' ? null : 'files');
+  // The inline security pane closes asynchronously with the toolbar.
+  if (!document.querySelector('dialog[open]:not(#control-center dialog)')) toggleFilePanel();
 });
-$('settings-toggle').addEventListener('click', () => showPanel(activePanel === 'settings' ? null : 'settings'));
 $('send-secure-attention').addEventListener('click', () => {
   if (!connected || !client) return;
   client.sendCtrlAltDel();
   showPanel(null);
-  client.focus();
+  display.focus();
 });
 $('files-close').addEventListener('click', () => showPanel(null));
-$('settings-close').addEventListener('click', () => showPanel(null));
-window.mygo.on('toggle-desktop-controls', () => {
-  if (soundDialog.open) soundDialog.close();
-  if (diagnostics.open) diagnostics.close();
-  if (controls.open) controls.close();
-  else if (!document.querySelector('dialog[open]')) {
-    if (activePanel) showPanel(null);
-    controls.showModal();
-  }
+window.mygo.on('desktop-fullscreen', active => {
+  $('exit-fullscreen').hidden = !active;
+  const toggle = $('toggle-fullscreen');
+  toggle.classList.toggle('fullscreen', active);
+  toggle.querySelector('span').textContent = active ? t('viewer.toolbar.exitFull') : t('viewer.toolbar.enterFull');
 });
-window.mygo.on('tab-network-status', x => {
+for (const id of ['toggle-fullscreen', 'exit-fullscreen']) {
+  $(id).addEventListener('click', () => {
+    toolbar.close();
+    window.mygo.call('Manager.ToggleFullScreen').catch(console.error);
+  });
+}
+function showDiagnostics(x) {
   if (diagnostics.open) { diagnostics.close(); return; }
   if (x < 0 || !connected) return;
-  if (soundDialog.open) soundDialog.close();
-  if (controls.open) controls.close();
+  unlock.close();
+  toolbar.close();
   if (document.querySelector('dialog[open]')) return;
   diagnostics.style.setProperty('--monitor-x', x + 'px');
   diagnostics.showModal();
-});
+}
+window.mygo.on('tab-network-status', showDiagnostics);
+$('show-diagnostics').addEventListener('click', () => showDiagnostics(innerWidth));
 $('diagnostics-close').addEventListener('click', () => diagnostics.close());
-for (const dialog of [controls, diagnostics, soundDialog]) {
+for (const dialog of [diagnostics, $('unlock-dialog'), $('unlock-prompt'), $('unlock-timeout')]) {
   dialog.addEventListener('click', event => {
-    if (dialog === controls && event.target.closest('button')) { controls.close(); return; }
-    if (event.target !== dialog) return;
+    if (event.target !== dialog || dialog.ariaBusy === 'true') return;
     const rect = dialog.getBoundingClientRect();
     if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
   }, true);
   dialog.addEventListener('close', () => {
-    if (!activePanel && !document.querySelector('dialog[open]')) client?.focus();
+    if (!activePanel && !document.querySelector('dialog[open]')) display.focus();
   });
 }
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && activePanel && !document.querySelector('dialog[open]')) {
+  if (!event.isComposing && event.key === 'Escape' && (display.panning || activePanel) && !document.querySelector('dialog[open]')) {
     event.preventDefault();
     event.stopPropagation();
-    showPanel(null);
+    if (!uploadMenu.hidden) {
+      showUploadMenu(null);
+      uploadOptions.focus();
+    } else if (files.clearSearch()) return;
+    else if (display.panning) display.stopPan();
+    else showPanel(null);
   }
 }, true);
-$('disconnect').addEventListener('click', () => disconnect());
+$('disconnect').addEventListener('click', () => {
+  toolbar.close();
+  confirmDisconnect.returnValue = 'cancel';
+  confirmDisconnect.showModal();
+});
+confirmDisconnect.addEventListener('close', () => {
+  if (confirmDisconnect.returnValue === 'disconnect' && connected) disconnect('', '', { manual: true });
+  else display.focus();
+});
+$('cancel-reconnect').addEventListener('click', () => disconnect());
 $('refresh').addEventListener('click', () => readDirectory(directory));
-$('upload').addEventListener('click', () => {
-  const target = directory;
-  transfer(() => upload('UploadDialog', target), target, true);
+
+function showUploadMenu(item) {
+  uploadMenu.hidden = !item;
+  uploadOptions.setAttribute('aria-expanded', String(!!item));
+  item?.focus();
+}
+
+uploadOptions.addEventListener('click', () => showUploadMenu(uploadMenu.hidden ? $('upload-files') : null));
+$('upload-actions').addEventListener('keydown', event => {
+  if (event.target === $('upload')) return;
+  if (event.key === 'Tab' && !uploadMenu.hidden) {
+    showUploadMenu(null);
+    uploadOptions.focus();
+    return;
+  }
+  const first = $('upload-files');
+  const last = $('upload-folder');
+  switch (event.key) {
+    case 'Home': showUploadMenu(first); break;
+    case 'End': showUploadMenu(last); break;
+    case 'ArrowDown': showUploadMenu(event.target === first ? last : first); break;
+    case 'ArrowUp': showUploadMenu(event.target === last ? first : last); break;
+    default: return;
+  }
+  event.preventDefault();
 });
-$('download').addEventListener('click', () => {
-  download(Array.from(list.querySelectorAll('input:checked'), box => box.value));
-});
+
+function dismissUploadMenu(event) {
+  if (!uploadMenu.hidden && !uploadMenu.contains(event.target) && !uploadOptions.contains(event.target)) showUploadMenu(null);
+}
+document.addEventListener('pointerdown', dismissUploadMenu, true);
+document.addEventListener('focusin', dismissUploadMenu);
+
+function pickUpload(method) {
+  showUploadMenu(null);
+  if (!$('upload').disabled) transfers.start(method, [directory], directory);
+}
+
+$('upload').addEventListener('click', () => pickUpload('UploadDialog'));
+$('upload-files').addEventListener('click', () => $('upload').click());
+$('upload-folder').addEventListener('click', () => pickUpload('UploadFolder'));
+$('drop-target').addEventListener('click', () => $('upload').click());
+$('reselect-upload').addEventListener('click', () => pickUpload(transfers.reselectMethod));
+$('download').addEventListener('click', () => download(files.selected));
 $('mkdir').addEventListener('click', () => {
   $('folder-name').value = '';
   $('folder-dialog').returnValue = '';
@@ -914,7 +1033,7 @@ $('folder-dialog').addEventListener('close', async () => {
     await call('Mkdir', target, $('folder-name').value);
     if (directory === target) readDirectory(target);
   } catch (err) {
-    transferMessage(errorMessage(err), true);
+    window.alert(errorMessage(err));
   }
 });
 
@@ -934,7 +1053,7 @@ async function init() {
 function changeProtocol() {
   syncTransport(form);
   form.elements.storedPassword.checked = false;
-  $('stored-row').hidden = true;
+  form.elements.storedSSHPassword.checked = false;
 }
 form.elements.protocol.addEventListener('change', changeProtocol);
 form.elements.sshTunnel.addEventListener('change', changeProtocol);
@@ -951,7 +1070,7 @@ $('save-connection').addEventListener('click', async () => {
   button.disabled = true;
   $('connect').disabled = true;
   try {
-    await saveProfile(connectOptions());
+    await saveProfile(profileFromForm(form));
     editingSnapshot = undefined;
     $('connection-dialog').close();
     status(t('viewer.status.saved'));

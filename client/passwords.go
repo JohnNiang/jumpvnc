@@ -7,10 +7,12 @@ import (
 )
 
 var errPasswordNotFound = errors.New("未保存密码")
+var errPasswordStoreUnavailable = errors.New("无法读取已保存的密码，请重新输入")
 
 type savedPasswords struct {
-	VNC string `json:"vnc,omitempty"`
-	SSH string `json:"ssh,omitempty"`
+	VNC    string `json:"vnc,omitempty"`
+	SSH    string `json:"ssh,omitempty"`
+	Unlock string `json:"unlock,omitempty"`
 }
 
 type passwordStore interface {
@@ -130,7 +132,9 @@ func (s *libraryStore) resolvePasswords(id string, p Profile) (Profile, error) {
 			return p, nil
 		}
 		passwords, err := s.passwords.Get(old.PasswordRef)
-		if err != nil && !errors.Is(err, errPasswordNotFound) {
+		// A connection can prompt for credentials when the store is locked.
+		// Edits still fail on a read error to avoid dropping a retained password.
+		if err != nil && !errors.Is(err, errPasswordNotFound) && !errors.Is(err, errPasswordStoreUnavailable) {
 			return p, err
 		}
 		if p.StoredPassword && p.VNCPassword == "" {

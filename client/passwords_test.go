@@ -12,12 +12,16 @@ type memoryPasswordStore struct {
 	mu        sync.Mutex
 	values    map[string]savedPasswords
 	failSet   bool
+	failRead  bool
 	beforeSet func()
 }
 
 func (s *memoryPasswordStore) Get(ref string) (savedPasswords, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failRead {
+		return savedPasswords{}, errPasswordStoreUnavailable
+	}
 	value, ok := s.values[ref]
 	if !ok {
 		return value, errPasswordNotFound
@@ -131,6 +135,36 @@ func TestSavedPasswordsLifecycle(t *testing.T) {
 	}
 }
 
+func TestSVNCPasswordUpdateAndAccountChange(t *testing.T) {
+	s := testLibrary(t)
+	p := defaultProfile()
+	p.Host, p.SSHPassword, p.StoredSSHPassword = "workstation.invalid", "initial-fixture", true
+	lib, err := s.saveServer(Server{Name: "Workstation", Profile: p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := lib.Servers[0]
+	edit := initial.Profile
+	edit.SSHPassword = "updated-fixture"
+	updated, err := s.saveConnectionProfile(initial.ID, edit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.passwords.Get(initial.Profile.PasswordRef); !errors.Is(err, errPasswordNotFound) {
+		t.Fatal("old connection credential retained after update")
+	}
+	resolved, err := s.resolvePasswords(updated.ID, updated.Profile)
+	if err != nil || resolved.SSHPassword != "updated-fixture" || resolved.VNCPassword != "" {
+		t.Fatal("SVNC did not resolve the updated connection password")
+	}
+	changed := updated.Profile
+	changed.User = "another-user"
+	resolved, err = s.resolvePasswords(updated.ID, changed)
+	if err != nil || resolved.StoredSSHPassword || resolved.SSHPassword != "" {
+		t.Fatal("SVNC password was reused for another user")
+	}
+}
+
 func TestPasswordSaveFailuresPreservePreviousCredentials(t *testing.T) {
 	s := testLibrary(t)
 	mem := s.passwords.(*memoryPasswordStore)
@@ -175,6 +209,35 @@ func TestPasswordSaveFailuresPreservePreviousCredentials(t *testing.T) {
 	}
 	if old, err := mem.Get(oldRef); err != nil || old.VNC != "never-persist-this" {
 		t.Fatal("failed config write removed previous credentials")
+	}
+}
+
+func TestUnavailablePasswordStoreAllowsManualLoginButPreservesSavedPasswords(t *testing.T) {
+	s := testLibrary(t)
+	server := testServer()
+	server.Profile.Transport = "forward"
+	server.Profile.StoredPassword = true
+	server.Profile.StoredSSHPassword = true
+	server.Profile.SSHPassword = "saved-ssh"
+	lib, err := s.saveServer(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server = lib.Servers[0]
+	mem := s.passwords.(*memoryPasswordStore)
+	mem.failRead = true
+	p, err := s.resolvePasswords(server.ID, server.Profile)
+	if err != nil || p.StoredPassword || p.StoredSSHPassword || p.SSHPassword != "" || p.VNCPassword != "" {
+		t.Fatal("unavailable store did not fall back to manual entry")
+	}
+	server.Profile.SSHPassword = "replacement"
+	if _, err := s.saveServer(server); !errors.Is(err, errPasswordStoreUnavailable) {
+		t.Fatal("a partial update discarded the unreadable VNC password")
+	}
+	mem.failRead = false
+	old, err := mem.Get(server.Profile.PasswordRef)
+	if err != nil || old.SSH != "saved-ssh" || old.VNC != "never-persist-this" {
+		t.Fatal("read failure changed the saved passwords")
 	}
 }
 

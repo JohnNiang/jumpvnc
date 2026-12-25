@@ -20,23 +20,30 @@ import (
 )
 
 type session struct {
-	id           string
-	started      time.Time
-	received     atomic.Int64
-	sent         atomic.Int64
-	rttMu        sync.RWMutex
-	rtt          time.Duration
-	rttAt        time.Time
-	rttHistory   []rttSample
-	ssh          *ssh.Client
-	files        *sftp.Client
-	fileLocation *FileLocation
-	bridge       *http.Server
-	ctx          context.Context
-	cancel       context.CancelFunc
-	closing      sync.Once
-	busy         atomic.Bool
-	uploading    atomic.Pointer[uploadBatch]
+	id          string
+	started     time.Time
+	received    atomic.Int64
+	sent        atomic.Int64
+	rttMu       sync.RWMutex
+	rtt         time.Duration
+	rttAt       time.Time
+	rttHistory  []rttSample
+	ssh         *ssh.Client
+	pingChannel ssh.Channel
+	unlock      *desktopUnlock
+	globalMu    sync.Mutex // SSH global requests requiring replies share a single response queue.
+	filesMu     sync.Mutex
+	openingSFTP atomic.Bool
+	files       *sftp.Client
+	fileService FileService
+	bridge      *http.Server
+	ctx         context.Context
+	cancel      context.CancelFunc
+	closing     sync.Once
+	networkLost bool // Set once during close and read after closing.Do returns.
+	transfer    atomic.Pointer[activeTransfer]
+	paste       atomic.Pointer[clipboardSelection]
+	retry       *transferBatch // Only accessed by the active transfer.
 }
 
 func openSession(p Profile) (*session, string, error) {
@@ -53,7 +60,7 @@ func openSession(p Profile) (*session, string, error) {
 			return nil, "", fmt.Errorf("连接 VNC: %w", err)
 		}
 		s := &session{id: rand.Text(), started: time.Now(), ctx: ctx, cancel: cancel}
-		url, err := s.startBridge(raw)
+		url, err := s.startBridge(&directVNCConn{Conn: raw, session: s})
 		if err != nil {
 			raw.Close()
 			s.close()
@@ -63,24 +70,24 @@ func openSession(p Profile) (*session, string, error) {
 		context.AfterFunc(ctx, func() { raw.Close() })
 		return s, url, nil
 	}
-	client, err := p.dial(ctx)
+	var fingerprint string
+	client, err := p.dialVerified(ctx, &fingerprint)
 	if err != nil {
 		cancel()
 		return nil, "", err
 	}
 	s := &session{id: rand.Text(), started: time.Now(), ctx: ctx, cancel: cancel, ssh: client}
-	timer := time.AfterFunc(sshTimeout, func() { client.Close() })
-	s.files, err = sftp.NewClient(client)
-	if err == nil {
-		s.fileLocation = readFileLocation(client)
+	if p.Transport == "subsystem" && p.launchKey == nil {
+		target := p
+		target.SSHPassword, target.VNCPassword = "", ""
+		s.unlock = &desktopUnlock{target: target, fingerprint: fingerprint}
 	}
-	timer.Stop()
-	// File access is optional. A denied SFTP subsystem must not deny desktop access.
 	rawVNC, err := s.openDesktop(ctx, p)
 	if err != nil {
 		s.close()
 		return nil, "", err
 	}
+	s.pingChannel, _ = rawVNC.(ssh.Channel)
 	url, err := s.startBridge(rawVNC)
 	if err != nil {
 		s.close()
@@ -94,14 +101,51 @@ func openSession(p Profile) (*session, string, error) {
 	return s, url, nil
 }
 
-func (s *session) close() {
+// Only monitor the remote TCP stream. A WebView closing its local WebSocket
+// can also cause a network error in either direction of the bridge.
+type directVNCConn struct {
+	net.Conn
+	session *session
+}
+
+func (c *directVNCConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		c.session.closeWithError(err)
+	}
+	return n, err
+}
+
+func (c *directVNCConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		c.session.closeWithError(err)
+	}
+	return n, err
+}
+
+func isNetworkError(err error) bool {
+	var networkErr net.Error
+	return !errors.Is(err, net.ErrClosed) && (errors.As(err, &networkErr) || errors.Is(err, io.ErrUnexpectedEOF))
+}
+
+func (s *session) close() { s.closeWithError(nil) }
+
+func (s *session) closeWithError(err error) {
 	s.closing.Do(func() {
+		s.networkLost = isNetworkError(err)
 		s.cancel()
 		if s.ssh != nil {
 			s.ssh.Close()
+			// SSH channels can report EOF before the transport publishes its
+			// error. Close first so Wait also completes for a channel-only EOF.
+			s.networkLost = s.networkLost || isNetworkError(s.ssh.Wait())
 		}
-		if s.files != nil {
-			s.files.Close()
+		s.filesMu.Lock()
+		files := s.files
+		s.filesMu.Unlock()
+		if files != nil {
+			files.Close()
 		}
 		if s.bridge != nil {
 			s.bridge.Close()
@@ -109,26 +153,49 @@ func (s *session) close() {
 	})
 }
 
+func (s *session) ping() (bool, error) {
+	// A stalled location request holds SSH's global reply queue. The
+	// desktop channel has its own queue. Even a rejection proves liveness.
+	if !s.globalMu.TryLock() {
+		if s.pingChannel != nil {
+			_, err := s.pingChannel.SendRequest("keepalive@openssh.com", true, nil)
+			return err == nil, err
+		}
+		_, _, err := s.ssh.SendRequest("keepalive@openssh.com", false, nil)
+		return false, err
+	}
+	defer s.globalMu.Unlock()
+	// OpenSSH may reject the extension. Its reply still measures a round trip.
+	_, _, err := s.ssh.SendRequest("keepalive@openssh.com", true, nil)
+	return err == nil, err
+}
+
 func (s *session) keepAlive() {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		start := time.Now()
-		timer := time.AfterFunc(sshTimeout, func() { s.close() })
-		ok, _, err := s.ssh.SendRequest("keepalive@openssh.com", true, nil)
+		timer := time.AfterFunc(sshTimeout, func() { s.closeWithError(context.DeadlineExceeded) })
+		ok, err := s.ping()
 		timer.Stop()
 		if err != nil {
-			s.close()
+			s.closeWithError(err)
 			return
 		}
 		if ok {
 			now := time.Now()
 			s.recordRTT(now, now.Sub(start))
 		}
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-ticker.C:
+		// Probe every five seconds when idle, once per second during a transfer.
+		for range 5 {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			if s.transfer.Load() != nil {
+				break
+			}
 		}
 	}
 }
@@ -171,7 +238,7 @@ func (s *session) serveVNC(w http.ResponseWriter, r *http.Request, rawVNC io.Rea
 	defer conn.CloseNow()
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
-	vnc := &measuredConn{Conn: rawVNC, received: &s.received, sent: &s.sent}
+	vnc := &measuredConn{Conn: rawVNC, session: s}
 	defer vnc.Close()
 	stop := context.AfterFunc(ctx, func() { vnc.Close() })
 	defer stop()
@@ -179,10 +246,12 @@ func (s *session) serveVNC(w http.ResponseWriter, r *http.Request, rawVNC io.Rea
 	done := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(vnc, ws)
+		s.waitForExplicitLock()
 		done <- err
 		vnc.Close()
 	}()
 	_, err = io.Copy(ws, vnc)
+	s.waitForExplicitLock()
 	if err == nil || errors.Is(err, net.ErrClosed) {
 		conn.Close(websocket.StatusNormalClosure, "")
 	}
@@ -207,7 +276,7 @@ func (s *session) openDesktop(ctx context.Context, p Profile) (io.ReadWriteClose
 	if err != nil {
 		return nil, fmt.Errorf("打开桌面通道: %w", err)
 	}
-	go ssh.DiscardRequests(requests)
+	go s.desktopRequests(requests)
 	ok, err := channel.SendRequest("subsystem", true, ssh.Marshal(struct{ Name string }{"vnc"}))
 	if !stop() || ctx.Err() != nil {
 		channel.Close()

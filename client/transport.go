@@ -99,6 +99,10 @@ func homePath(name string) (string, error) {
 }
 
 func (p Profile) dial(ctx context.Context) (*ssh.Client, error) {
+	return p.dialVerified(ctx, nil)
+}
+
+func (p Profile) dialVerified(ctx context.Context, fingerprint *string) (*ssh.Client, error) {
 	p = p.withDefaults()
 	host := strings.Trim(strings.TrimSpace(p.Host), "[]")
 	if host == "" || strings.ContainsAny(host, " /\\\r\n\t\x00") || strings.HasPrefix(host, "-") || p.User == "" {
@@ -118,9 +122,24 @@ func (p Profile) dial(ctx context.Context) (*ssh.Client, error) {
 
 	address := net.JoinHostPort(host, strconv.Itoa(p.Port))
 	keyAddress := p.hostKeyAddress(address)
+	verify := p.hostKeyCallback(keyAddress, address)
 	sshConfig := &ssh.ClientConfig{
 		User: p.User, Auth: auth,
-		HostKeyCallback: p.hostKeyCallback(keyAddress, address),
+		HostKeyCallback: func(host string, addr net.Addr, key ssh.PublicKey) error {
+			if err := verify(host, addr, key); err != nil {
+				return err
+			}
+			if fingerprint != nil {
+				verified := ssh.FingerprintSHA256(key)
+				if *fingerprint != "" && *fingerprint != verified {
+					return errors.New("服务器身份已更改")
+				}
+				if *fingerprint == "" {
+					*fingerprint = verified
+				}
+			}
+			return nil
+		},
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, sshTimeout)

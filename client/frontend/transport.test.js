@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { bindConnectionForm, syncTransport, setProfile, profileFromForm, desktopEndpoint } from './transport.js';
+import { bindConnectionForm, syncTransport, setProfile, profileFromForm, connectionAttempt, desktopEndpoint } from './transport.js';
+import { applyCredentials } from './auth.js';
 
 function field(value = '') {
   let text = String(value);
@@ -14,6 +15,7 @@ function fixture() {
   return { elements, rows, dataset: {}, querySelector: selector => selector === '.connection-advanced' ? advanced : rows[selector.slice(1, -1)],
     querySelectorAll: selector => [rows[selector.slice(1, -1)]] };
 }
+globalThis.window = { mygo: { platform: 'win32' } };
 const form = fixture();
 const p = { transport: 'subsystem', host: 'desktop', port: 5922, user: 'vncuser', jump: '',
   identity: '/custom/client', knownHosts: '/custom/known_hosts', hostKeyAlias: 'pinned-desktop', vncPort: 0, storedPassword: true };
@@ -106,11 +108,19 @@ assert.equal(refreshed.storedPassword, false);
 
 // Reconnect still reloads edits from the manager while skipping the failed VNC revision.
 for (const revision of ['', 'old-keychain-item']) {
-  const saved = { ...p, passwordRef: revision, windowsAccount: 'wrd', storedWindowsPassword: true };
-  setProfile(reopened, saved, revision);
-  assert.equal(profileFromForm(reopened).storedPassword, false);
-  setProfile(reopened, { ...saved, passwordRef: 'replacement' }, revision);
-  assert.equal(profileFromForm(reopened).storedPassword, false);
+  const saved = { ...tunnel, passwordRef: revision, storedPassword: true, storedSSHPassword: true };
+  setProfile(reopened, saved);
+  const attempt = connectionAttempt(reopened, saved, revision);
+  assert.equal(attempt.storedPassword, false);
+  applyCredentials(attempt, { vncPassword: 'temporary', sshPassword: 'temporary-ssh' });
+  assert.equal(profileFromForm(reopened).storedPassword, true);
+  assert.equal(profileFromForm(reopened).storedSSHPassword, true);
+  assert.equal(profileFromForm(reopened).sshPassword, '');
+  const replacement = { ...saved, passwordRef: 'replacement' };
+  setProfile(reopened, replacement);
+  reopened.elements.sshPassword.value = 'once';
+  assert.equal(connectionAttempt(reopened, replacement, revision).storedPassword, true);
+  assert.equal(profileFromForm(reopened).sshPassword, '');
 }
 
 const keyForm = fixture();
@@ -135,3 +145,22 @@ delete keyForm.dataset.identity;
 keyForm.elements.storedPassword.checked = true;
 onInput({ target: keyForm.elements.identity });
 assert.equal(keyForm.elements.storedPassword.checked, true);
+
+for (const platform of ['win32', 'darwin', 'linux']) {
+  window.mygo.platform = platform;
+  const supported = platform !== 'linux';
+  for (const profile of [p, plain, tunnel]) {
+    const edit = fixture();
+    setProfile(edit, { ...profile, storedPassword: true, storedSSHPassword: true });
+    for (const name of ['storedPassword', 'storedSSHPassword']) {
+      assert.equal(edit.elements[name].disabled, !supported);
+      assert.equal(edit.elements[name].checked, supported);
+    }
+    const saved = profileFromForm(edit);
+    assert.equal(saved.storedPassword, supported && profile.transport !== 'subsystem');
+    assert.equal(saved.storedSSHPassword, supported && profile.transport !== 'vnc');
+    edit.elements.storedSSHPassword.checked = false;
+    syncTransport(edit);
+    assert.equal(profileFromForm(edit).storedSSHPassword, false);
+  }
+}

@@ -34,6 +34,13 @@ type Library struct {
 	Version int      `json:"version"`
 	Folders []Folder `json:"folders"`
 	Servers []Server `json:"servers"`
+	unlocks map[string]unlockSettings
+}
+
+// Keep machine-local unlock revisions out of the manager's IPC model.
+type libraryFile struct {
+	Library
+	Unlocks map[string]unlockSettings `json:"unlocks,omitempty"`
 }
 
 // Each mutation reloads and atomically replaces the file. A failed write leaves
@@ -43,11 +50,12 @@ type libraryStore struct {
 	filename  string
 	initial   Library
 	passwords passwordStore
+	unlocks   passwordStore
 }
 
 func newLibraryStore(dir string) *libraryStore {
 	initial := Library{Version: 1, Folders: []Folder{}, Servers: []Server{}}
-	return &libraryStore{filename: filepath.Join(dir, "connections.json"), initial: initial, passwords: newPasswordStore()}
+	return &libraryStore{filename: filepath.Join(dir, "connections.json"), initial: initial, passwords: newPasswordStore(), unlocks: newUnlockPasswordStore()}
 }
 
 func (s *libraryStore) read() (Library, error) {
@@ -67,10 +75,12 @@ func (s *libraryStore) load() (Library, error) {
 	if err != nil {
 		return Library{}, fmt.Errorf("读取连接配置: %w", err)
 	}
-	var lib Library
-	if err := json.Unmarshal(data, &lib); err != nil {
+	var stored libraryFile
+	if err := json.Unmarshal(data, &stored); err != nil {
 		return Library{}, fmt.Errorf("连接配置损坏，未覆盖原文件: %w", err)
 	}
+	lib := stored.Library
+	lib.unlocks = stored.Unlocks
 	if lib.Version != 1 {
 		return Library{}, errors.New("不支持此版本的连接配置")
 	}
@@ -119,7 +129,7 @@ func (s *libraryStore) update(change func(*Library) error) (Library, error) {
 		lib.Servers[i].Profile.SSHPassword = ""
 		lib.Servers[i].Profile.TrustHostKey, lib.Servers[i].Profile.TrustHost = "", ""
 	}
-	data, err := json.MarshalIndent(lib, "", "  ")
+	data, err := json.MarshalIndent(libraryFile{Library: lib, Unlocks: lib.unlocks}, "", "  ")
 	if err != nil {
 		return Library{}, err
 	}
@@ -183,7 +193,7 @@ func (s *libraryStore) saveServerRecord(server Server, profileOnly bool) (Librar
 	if err := p.validateTransport(); err != nil {
 		return Library{}, err
 	}
-	var newRef, oldRef string
+	var newRef, oldRef, oldUnlock string
 	lib, err := s.update(func(lib *Library) error {
 		if server.FolderID != "" && !lib.hasFolder(server.FolderID) {
 			return errors.New("分类已被删除，请重新选择")
@@ -201,6 +211,9 @@ func (s *libraryStore) saveServerRecord(server Server, profileOnly bool) (Librar
 					return err
 				}
 				oldRef = existing.Profile.PasswordRef
+				if !sameCredentialTarget(existing.Profile.withDefaults(), server.Profile.withDefaults()) {
+					oldUnlock = lib.removeUnlock(existing)
+				}
 				server.CreatedAt, server.LastOpened = existing.CreatedAt, existing.LastOpened
 				lib.Servers[i] = server
 				return nil
@@ -221,8 +234,11 @@ func (s *libraryStore) saveServerRecord(server Server, profileOnly bool) (Librar
 	})
 	if err != nil {
 		s.cleanupPassword(newRef)
-	} else if oldRef != "" && oldRef != server.Profile.PasswordRef {
-		s.cleanupPassword(oldRef)
+	} else {
+		if oldRef != server.Profile.PasswordRef {
+			s.cleanupPassword(oldRef)
+		}
+		s.cleanupUnlock(oldUnlock)
 	}
 	return lib, err
 }
@@ -285,6 +301,7 @@ func (s *libraryStore) deleteServers(ids ...string) (Library, error) {
 		wanted[id] = true
 	}
 	refs := make(map[string]bool)
+	var unlocks []string
 	lib, err := s.update(func(lib *Library) error {
 		if len(wanted) == 0 {
 			return errors.New("连接不存在")
@@ -296,6 +313,9 @@ func (s *libraryStore) deleteServers(ids ...string) (Library, error) {
 			delete(wanted, server.ID)
 			if ref := server.Profile.PasswordRef; ref != "" {
 				refs[ref] = true
+			}
+			if ref := lib.removeUnlock(server); ref != "" {
+				unlocks = append(unlocks, ref)
 			}
 			return true
 		})
@@ -310,6 +330,9 @@ func (s *libraryStore) deleteServers(ids ...string) (Library, error) {
 		}
 		for ref := range refs {
 			s.cleanupPassword(ref)
+		}
+		for _, ref := range unlocks {
+			s.cleanupUnlock(ref)
 		}
 	}
 	return lib, err
@@ -332,7 +355,7 @@ func (s *libraryStore) rememberIdentity(id string, target Profile, previous stri
 		return nil, nil
 	}
 	var updated *Profile
-	var oldRef string
+	var oldRef, oldUnlock string
 	_, err := s.update(func(lib *Library) error {
 		for i := range lib.Servers {
 			server := &lib.Servers[i]
@@ -352,6 +375,7 @@ func (s *libraryStore) rememberIdentity(id string, target Profile, previous stri
 				return err
 			}
 			oldRef = old.PasswordRef
+			oldUnlock = lib.removeUnlock(*server)
 			server.Profile = next
 			updated = &next
 			return nil
@@ -362,5 +386,6 @@ func (s *libraryStore) rememberIdentity(id string, target Profile, previous stri
 		return nil, err
 	}
 	s.cleanupPassword(oldRef)
+	s.cleanupUnlock(oldUnlock)
 	return updated, nil
 }

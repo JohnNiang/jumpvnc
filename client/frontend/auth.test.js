@@ -29,6 +29,18 @@ assert.equal(saved.storedPassword, true);
 assert.equal(saved.storedSSHPassword, true);
 assert.equal(profileToSave(base, { vncPassword: 'new-vnc' }).storedPassword, true);
 
+const oneUse = { ...base, transport: 'forward', vncPassword: 'temporary', sshPassword: 'temporary-ssh' };
+const onlySSH = profileToSave(oneUse, { sshPassword: 'replacement' });
+assert.equal(onlySSH.sshPassword, 'replacement');
+assert.equal(onlySSH.vncPassword, '');
+assert.equal(onlySSH.storedPassword, false);
+const onlyVNC = profileToSave(oneUse, { vncPassword: 'replacement' }, { storedSSHPassword: true });
+assert.equal(onlyVNC.sshPassword, '');
+assert.equal(onlyVNC.storedSSHPassword, true);
+assert.equal(onlyVNC.storedPassword, true);
+assert.equal(oneUse.sshPassword, 'temporary-ssh');
+assert.equal(oneUse.vncPassword, 'temporary');
+
 const windows = { ...base, user: 'gateway', windowsAccount: '.\\alice', storedPassword: true, storedSSHPassword: true };
 assert.deepEqual(missingCredentials(windows), []);
 assert.deepEqual(missingCredentials({ ...windows, storedWindowsPassword: true }), []);

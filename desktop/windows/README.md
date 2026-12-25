@@ -42,9 +42,27 @@ cmake --build build --config Release --target input-smoke cursor-smoke
 
 通过回环 SSH 隧道验证实际 Alpha 协商和回退：设置 `SVNC_RFB_ALPHA_ADDRESS`、`SVNC_RFB_PASSWORD_FILE`，运行 `go test ./tests/integration -run TestLibVNCAlphaCursor -v -count=1`。该检查只读，不移动鼠标、不注入按键、不改写剪贴板。
 
+### 锁屏识别验证（Windows 10 / 11）
+
+```powershell
+cmake --build build --config Release --target lock-screen-smoke lock-screen-probe svnc-desktop-probe
+.\build\Release\lock-screen-smoke.exe
+.\build\Release\lock-screen-probe.exe
+```
+
+`lock-screen-smoke` 使用合成的会话和焦点状态。`lock-screen-probe` 在当前物理控制台观察 90 秒，只输出状态变化。从其他会话（例如 SSH 或 RDP）运行时，只查询物理控制台状态，跳过焦点检查并以退出码 2 结束。探针不请求提权、不读取输入值、不发送按键。测试目标不随服务安装。
+
+要验证服务模式，在隔离的测试部署中将后端配置指向 `svnc-desktop-probe.exe`。保留现有服务启动方式，测试后端会在启动后 90 秒内通过独立线程观测，在桌面日志中记录 `lock.probe`。它仍提供原有的远程桌面功能。正式 `svnc-desktop.exe` 不包含探针。
+
+以上命令使用 Visual Studio 的 Release 输出目录。在已获授权的测试控制台中依次核对已解锁、锁屏壁纸、PIN 输入、密码输入、切换用户和手动解锁。普通桌面启动的进程只适合测会话状态和访问限制。`input-desktop-unavailable` 表示无法访问输入桌面，`thread-not-winlogon` 表示检测线程不在登录桌面。只有与服务桌面后端处于相同的会话和安全桌面时，才有条件验证登录控件。
+
+`pin-label` 和 `password-label` 仅表示受保护输入框的辅助功能标签匹配，不能确认选中的账户。未知标签记为 `protected-unknown`。两次采样的锁定状态或焦点不一致时，保留复查时的会话状态并将该次控件记为 `field=changed`。`password_seen` 和 `pin_seen` 单独报告是否见过稳定的标签，不要求完成整轮解锁。
+
+`cycles` 统计从已解锁到锁定、再回到已解锁的完整次数。会话状态不明或中途注销会中断当前计数。`with_password_label` 和 `with_pin_label` 分别统计其中观察到密码和 PIN 标签的次数，同一轮重复采样只计一次。控制台切换或任一标签未覆盖时输出 `INCONCLUSIVE`（退出码 3）。只有密码选项时单独核对密码结果，PIN 记为未覆盖。`OBSERVED` 也需对照实际操作逐项确认，任何结果都不会触发自动输入。
+
 ## 配置与部署
 
-Windows 默认安装为开机自动运行的系统服务。SFTP 默认关闭，启用时必须指定独立于服务账户 HOME 的文件目录，例如 `root: 'C:\Users\alice'`，并显式设置 `sftp.mode`。文件操作使用 Agent 的服务账户权限，由 `os.Root` 限定在配置的目录内；系统服务不自动跟随当前登录用户切换文件根目录。Agent 配置、主机私钥、VNC 密码和桌面后端需放在 SFTP 根目录之外，例如 `C:\ProgramData\SVNC`。右侧文件栏显示实际上传位置，进入子目录后上传到当前目录。
+Windows 安装程序默认创建使用单密码的系统服务。首次连接见[快速开始](../../readmes/README.zh-hans.md#快速开始)。手动部署使用的示例配置默认关闭 SFTP，启用时必须指定独立于服务账户 HOME 的文件目录，例如 `root: 'C:\Users\alice'`，并显式设置 `sftp.mode`。文件操作使用 Agent 的服务账户权限，由 `os.Root` 限定在配置的目录内；系统服务不自动跟随当前登录用户切换文件根目录。Agent 配置、主机私钥、凭据和桌面后端需放在 SFTP 根目录之外，例如 `C:\ProgramData\SVNC`。右侧文件栏显示实际上传位置，进入子目录后上传到当前目录。
 
 在仓库根目录构建 Agent：
 
@@ -52,7 +70,7 @@ Windows 默认安装为开机自动运行的系统服务。SFTP 默认关闭，�
 go build -o bin\jumpvnc-server.exe .\cmd\server
 ```
 
-以存放配置文件的目录为基准，将后端放到 `backends\windows\svnc-desktop.exe`。复制 `configs/windows.example.yaml`，准备 SSH 主机密钥、公钥授权文件和 `vnc-password.txt`。密码文件是 **1–8 字节可打印 ASCII 明文**，允许结尾一个 LF/CRLF，不是 TigerVNC/UltraVNC 的加密密码文件。密码不传入命令行，也不写入日志。用 NTFS ACL 限定运行账户和 SYSTEM/管理员读取配置、密钥及密码；交换目录不要包含这些文件。
+以下示例仅用于手动部署 SSH 公钥和独立 VNC 密码的兼容模式。以存放配置文件的目录为基准，将后端放到 `backends\windows\svnc-desktop.exe`。复制 `configs/windows.example.yaml`，准备 SSH 主机密钥、公钥授权文件和 `vnc-password.txt`。密码文件是 **1–8 字节可打印 ASCII 明文**，允许结尾一个 LF/CRLF，不是 TigerVNC/UltraVNC 的加密密码文件。密码不传入命令行，也不写入日志。用 NTFS ACL 限定运行账户和 SYSTEM/管理员读取配置、密钥及密码；交换目录不要包含这些文件。
 
 ```yaml
 vnc:
@@ -67,9 +85,9 @@ vnc:
 
 用户登录后自动显示 `JumpVNC Server` 托盘。双击图标可查看服务状态。当前控制台用户还可以查看和断开远程桌面连接。安装为系统服务时，普通窗口不显示「设置」。右键点击托盘图标，选择「以管理员身份管理」并通过 Windows UAC 授权后，才能管理服务和修改配置。
 
-「连接配置」显示 SSH 监听、VNC 后端、SSH 登录用户名和 Windows 运行用户。启用 SFTP 后，可以输入完整根目录或用「浏览…」选择现有文件夹，再选「保存目录」。监听地址和 SFTP 访问模式通过「编辑配置」修改。
+标准安装在「设置 → JumpServer 接入」显示地址、端口和用户名。点击「复制连接密码」获取独立 Viewer 或 JumpServer 密码账号使用的完整密码。「设置 → 高级设置 → SSH 连接」显示主机密钥指纹。文件根目录和访问权限在「设置 → 文件传输」中配置。
 
-「显示密码」可以查看当前密码，切走或关闭窗口会再次遮住。在「新密码」中输入 1–8 个可打印 ASCII 字符，再选「保存密码」。更改目录或密码后，重启服务生效。
+在「设置 → 高级设置 → 连接密码」中可以查看当前密码。新密码至少 8 个字符，点击「保存并应用」后服务会重启。同步更新 JumpServer 资产的 `vncuser` 账号密码和独立 Viewer 已保存的连接密码。
 
 关闭管理窗口只隐藏窗口，退出托盘或注销用户不会停止后台服务。停止服务会断开桌面和 SFTP 会话。
 
@@ -79,7 +97,7 @@ vnc:
 
 Windows 服务名和显示名均为 `JumpVNC`，默认安装目录为 `%ProgramFiles%\JumpVNC`。
 
-安装脚本默认同时配置登录后自动显示托盘，以及开始菜单中的 **JumpVNC Server** 入口。托盘读取系统服务的实际状态，可启动、停止、重启服务、修改 VNC 密码、编辑 `service.yaml` 和查看服务日志；关闭管理窗口只隐藏窗口，退出托盘或注销用户不会停止后台系统服务。配置和密码修改后需重启服务。普通用户可以查看服务状态；点击「以管理员身份管理」经 Windows UAC 授权后进行控制和配置。SFTP 默认关闭，可在 YAML 中设置访问模式及明确的文件根目录后启用。普通 VNC 入口保持关闭。
+安装脚本默认同时配置登录后自动显示托盘，以及开始菜单中的 **JumpVNC Server** 入口。托盘读取系统服务的实际状态，可启动、停止、重启服务、修改连接密码、编辑 `service.yaml` 和查看服务日志；关闭管理窗口只隐藏窗口，退出托盘或注销用户不会停止后台系统服务。直接修改配置文件后需重启服务。普通用户可以查看服务状态；点击「以管理员身份管理」经 Windows UAC 授权后进行控制和配置。标准安装默认允许读写公用文档下的 `JumpVNC Files`。手动部署的服务模式示例默认关闭 SFTP，设置访问模式及明确的文件根目录后可启用。普通 VNC 入口保持关闭。
 
 已有服务可以单独安装托盘登录入口：
 
@@ -92,7 +110,7 @@ Windows 服务名和显示名均为 `JumpVNC`，默认安装目录为 `%ProgramF
 托盘总是使用 Windows 服务注册的配置路径，`-config` 不会更改它管理的文件。同一用户、同一桌面和权限级别只保留一个管理托盘，重复打开管理窗口会激活已有窗口。安装时加 `-NoTray` 可只安装后台服务。
 
 
-用管理员权限把发布包解压到 `%ProgramFiles%\JumpVNC`。将 [服务模式示例](../../configs/windows.service.example.yaml) 复制为部署目录下的 `service.yaml`，并准备 SSH 主机密钥、`authorized_keys` 和 `vnc-password.txt`。服务以 `LocalSystem` 运行，限制部署目录、配置引用的可执行文件及密钥文件的 ACL，只允许管理员和 SYSTEM 修改。服务模式要求使用 SSH/SVNC 和 `libvncserver` 后端，并关闭普通 VNC 兼容入口。SFTP 可按需配置，启用时不接受服务账户 HOME 作为文件根目录，原有目录隔离、凭据排除和访问模式限制继续生效。回环后端只接受来自 Agent 进程的连接。若已有托盘或计划任务占用同一端口，先停止相应实例。
+用管理员权限把发布包解压到 `%ProgramFiles%\JumpVNC`。将 [服务模式示例](../../configs/windows.service.example.yaml) 复制为部署目录下的 `service.yaml`，并准备 SSH 主机密钥和 `connection-password.txt`。用户名为 `vncuser`，无需单独设置 VNC 密码。服务以 `LocalSystem` 运行，限制部署目录、配置引用的可执行文件及密钥文件的 ACL，只允许管理员和 SYSTEM 修改。服务模式要求使用 SSH/SVNC 和 `libvncserver` 后端，并关闭普通 VNC 兼容入口。SFTP 可按需配置，启用时不接受服务账户 HOME 作为文件根目录，原有目录隔离、凭据排除和访问模式限制继续生效。回环后端只接受来自 Agent 进程的连接。若已有托盘或计划任务占用同一端口，先停止相应实例。
 
 在部署目录打开管理员 PowerShell：
 
@@ -101,15 +119,25 @@ Windows 服务名和显示名均为 `JumpVNC`，默认安装目录为 `%ProgramF
 Get-Service JumpVNC
 ```
 
-用 SVNC 连接。Windows 停留在登录或锁屏界面时，在原生界面输入 Windows 凭据。若目标要求 `Ctrl+Alt+Del`，使用 Viewer「设置」中的「发送 Ctrl+Alt+Del」，并在 Windows 组策略的「Windows 登录选项」里允许服务发送软件安全注意序列。服务通过 Windows `SendSAS` API 请求该操作，由 Windows 执行组策略。Agent 和抓屏日志分别写入 `service.yaml.service.log` 与 `service.yaml.desktop.log`。
+用 SVNC 连接。Windows 停留在登录或锁屏界面时，在原生界面输入 Windows 凭据。若目标要求 `Ctrl+Alt+Del`，将鼠标移到 Viewer 的悬浮「工具」按钮上，点击快捷栏中的「Ctrl+Alt+Del」，并在 Windows 组策略的「Windows 登录选项」里允许服务发送软件安全注意序列。服务通过 Windows `SendSAS` API 请求该操作，由 Windows 执行组策略。Agent 和抓屏日志分别写入 `service.yaml.service.log` 与 `service.yaml.desktop.log`。
 
-在目标机断开物理显示器并冷启动，全程不连接 RDP，依次验证登录界面、登录、锁屏与解锁、注销后的重新登录。还需验证崩溃重启与手动停止服务后端口回收。自动填写或保存 Windows 凭据尚未实现。
+在目标机断开物理显示器并冷启动，全程不连接 RDP，依次验证登录界面、登录、锁屏与解锁、注销后的重新登录。还需验证崩溃重启与手动停止服务后端口回收。
+
+### 独立版 Windows 解锁
+
+需要配套更新 Viewer、Go Agent 和 `svnc-desktop.exe`。只支持已有本地账号登录的物理控制台，首次登录和注销后登录仍由用户完成。使用方式见 [Viewer Windows 解锁](../../client/README.md#windows-解锁)。
+
+系统服务核对活动会话、账号 SID 和桌面后端进程。唤醒锁屏后，如果仍在 LogonUI 且没有聚焦的受保护输入框，后端会通过系统服务请求一次 `Ctrl+Alt+Del`，由 Windows 按组策略处理。已有密码框或 PIN 框时跳过这一步。
+
+后端在 Winlogon 桌面复核 LogonUI 的账号、焦点和密码控件，仅通过该控件提交密码。遇到 PIN、未知控件、未出现密码框或控件拒绝写入时，交由用户手动操作。此功能不依赖 Credential Provider。系统确认成功解锁后，才记录本次连接与登录会话的对应关系。
+
+实机验收需核对手动解锁、连接时自动解锁、主动断开回锁和取消设置。另测 PIN、不同账号、多人连接、手动重新锁屏、断网重连和旧服务。只读探针的结果仅用于判断控件识别情况。
 
 开发调试需要以当前用户运行时，可显式使用 `deployments/windows/install-interactive.ps1` 注册交互任务。
 
 ## 支持范围
 
-- 仅 IPv4 回环监听，使用独立 VNC 密码认证，SSH 承担远程传输加密。
+- 仅 IPv4 回环监听，SSH 承担远程传输加密。标准安装从连接密码派生桌面凭据，公钥模式可单独配置 VNC 密码。
 - 主屏画面、普通键鼠、滚轮；每个连接独立跟踪按键状态，断线释放该连接持有的按键。
 - `view_only: true` 在服务端拒绝键鼠和客户端剪贴板写入，仍可查看画面和接收文本剪贴板。SFTP 的上传/下载权限通过 `sftp.mode` 单独配置。
 - 双向文本剪贴板：ExtendedClipboard 支持 UTF-8，旧客户端使用 Latin-1 回退；不传文件、HTML 或图像。JumpVNC 客户端在当前桌面窗口激活时自动双向同步系统文本剪贴板，也可通过“剪贴板”窗口手动发送或复制文本。

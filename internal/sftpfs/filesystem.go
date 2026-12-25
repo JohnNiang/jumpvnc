@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pkg/sftp"
 
@@ -24,6 +25,7 @@ type Filesystem struct {
 	maxSize    int64
 	maxHandles int
 	mutations  sync.Mutex
+	uploads    map[string]*upload // guarded by mutations, shared across SFTP sessions
 }
 
 func Open(cfg config.SFTP) (*Filesystem, error) {
@@ -31,20 +33,33 @@ func Open(cfg config.SFTP) (*Filesystem, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Filesystem{root: root, mode: cfg.Mode, maxSize: cfg.MaxFileSizeMiB << 20, maxHandles: cfg.MaxHandles}, nil
+	return &Filesystem{
+		root: root, mode: cfg.Mode, maxSize: cfg.MaxFileSizeMiB << 20,
+		maxHandles: cfg.MaxHandles, uploads: make(map[string]*upload),
+	}, nil
 }
 
-func (f *Filesystem) Close() error { return f.root.Close() }
+func (f *Filesystem) Close() error {
+	f.mutations.Lock()
+	defer f.mutations.Unlock()
+	for _, u := range f.uploads {
+		f.forgetUpload(u.name)
+	}
+	return f.root.Close()
+}
 
-func (f *Filesystem) Handlers(log *slog.Logger) sftp.Handlers {
+// Call the returned function once Serve has closed all session handles.
+func (f *Filesystem) Handlers(log *slog.Logger) (sftp.Handlers, func()) {
 	h := &handler{fs: f, log: log, handles: make(chan struct{}, f.maxHandles)}
-	return sftp.Handlers{FileGet: h, FilePut: h, FileCmd: h, FileList: h}
+	return sftp.Handlers{FileGet: h, FilePut: h, FileCmd: h, FileList: h}, h.endSession
 }
 
 type handler struct {
 	fs      *Filesystem
 	log     *slog.Logger
 	handles chan struct{}
+	uploads map[*upload]struct{}
+	timer   *time.Timer
 }
 
 func (h *handler) acquire() (func(), error) {
@@ -114,7 +129,10 @@ func (h *handler) openFile(r *sftp.Request) (*file, error) {
 		return nil, err
 	}
 
-	if p.Write {
+	// On Windows a client may reopen a temporary file with different casing.
+	base := filepath.Base(name)
+	temp := strings.HasPrefix(uploadKey(base), uploadPrefix)
+	if p.Write || temp {
 		h.fs.mutations.Lock()
 		defer h.fs.mutations.Unlock()
 	}
@@ -123,7 +141,15 @@ func (h *handler) openFile(r *sftp.Request) (*file, error) {
 		release()
 		return nil, err
 	}
-	return &file{fd: fd, h: h, op: r.Method, name: r.Filepath, appendMode: p.Append, release: release}, nil
+	f := &file{fd: fd, h: h, op: r.Method, name: r.Filepath, appendMode: p.Append, release: release}
+	if temp {
+		// A later open takes precedence over a previous session's cleanup.
+		h.fs.forgetUpload(name)
+		if p.Creat && p.Excl && p.Write && !p.Read && uploadName.MatchString(base) {
+			f.upload = h.trackUpload(name)
+		}
+	}
+	return f, nil
 }
 
 func (h *handler) openRegular(name string, p sftp.FileOpenFlags) (*os.File, error) {
@@ -193,6 +219,7 @@ type file struct {
 	read       atomic.Int64
 	written    atomic.Int64
 	failed     atomic.Bool
+	upload     *upload
 }
 
 func (f *file) ReadAt(p []byte, off int64) (int, error) {
@@ -241,7 +268,12 @@ func (f *file) TransferError(error) { f.failed.Store(true) }
 
 func (f *file) Close() error {
 	defer f.release()
-	err := f.fd.Close()
+	var err error
+	if f.upload != nil {
+		err = f.closeUpload()
+	} else {
+		err = f.fd.Close()
+	}
 	result := "success"
 	if err != nil || f.failed.Load() {
 		result = "failed"

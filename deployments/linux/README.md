@@ -2,6 +2,8 @@
 
 该示例在独立普通用户 `svnc` 下，通过 Xvfb 创建 1600×900 的 X11 桌面，支持 Xfce 和 KDE Plasma 6。自建 LibVNCServer 后端共享此桌面，Go Agent 提供 SSH 和 SFTP。适用于无显示器测试机；不提供多个登录用户的动态桌面分配。
 
+此手动部署示例使用 SSH 公钥和独立 VNC 密码。使用标准安装包和当前独立 Viewer 时，请按[Linux 单密码接入说明](../../docs/linux-install.md)操作。
+
 两种桌面共用 `dbus-x11 xinit xvfb xauth x11-utils xfonts-base`。Debian 13 的 Xfce 方案安装 `xfce4 xfce4-terminal`；可配合 `desktop-base greybird-gtk-theme elementary-xfce-icon-theme fonts-noto-cjk` 提供桌面主题、图标和中文字体。后端构建依赖及凭据准备见 [Linux 后端说明](../../desktop/linux/README.md)。
 
 Plasma 6 可安装 `kde-plasma-desktop kwin-x11 konsole dolphin systemsettings plasma-systemmonitor breeze-gtk-theme libgl1-mesa-dri`，使用 `--no-install-recommends` 时需明确安装 `kwin-x11`。此部署使用 `startplasma-x11`，不启用 Wayland 会话。
@@ -42,7 +44,7 @@ Plasma 使用此服务的私有 D-Bus 会话；可通过 `runuser -u svnc -- kwr
 
 `alivnc` 的专用测试账户未设置系统登录密码，Plasma 测试会话已将 `kscreenlockerrc` 的 `Daemon/Autolock` 和 `Daemon/LockOnResume` 设为 false。此设置不改变 Agent 的 SSH 公钥及 VNC 密码认证。
 
-Xvfb 只使用 Unix socket 和私有 Xauthority，VNC 只监听 `127.0.0.1:5900`。保留系统 SSH 作为跳板即可，无需在公网开放 5922/5900。在 JumpVNC 中使用 Agent `127.0.0.1:5922`、SSH 用户 `vncuser`、桌面连接方式 SVNC，并填写系统 SSH 跳板、Agent 私钥及可信主机公钥。
+Xvfb 只使用 Unix socket 和私有 Xauthority，VNC 只监听 `127.0.0.1:5900`。保留系统 SSH 作为跳板即可，无需在公网开放 5922/5900。使用支持公钥模式的客户端连接 Agent `127.0.0.1:5922`，配置系统 SSH 跳板、Agent 用户 `vncuser`、客户端私钥和可信主机公钥。桌面认证使用单独配置的 VNC 密码。
 
 停止测试环境用 `systemctl stop svnc-agent svnc-desktop-session`；重新启动用 `systemctl start svnc-desktop-session svnc-agent`。重启桌面会终止该虚拟会话中的应用；仅重启 svnc-agent 会中断远程连接并保留桌面应用。
 

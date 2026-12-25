@@ -1,6 +1,59 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bindFileDrop, fileActions, fileLocationPath, fileLocationNote } from './file-location.js';
+import { backgroundFiles, bindFileDrop, fileActions, fileLocationPath, fileLocationInfo, formatUploadLimit } from './file-location.js';
+
+test('paste displays the lower active limit without changing regular uploads', () => {
+  const location = { maxPasteBytes: 1024, maxUploadBytes: 4096 };
+  assert.equal(fileLocationInfo(location, true).limit, '1 KB');
+  assert.equal(fileLocationInfo(location).limit, '4 KB');
+  location.maxUploadBytes = 512;
+  assert.equal(fileLocationInfo(location, true).limit, '512 B');
+  assert.equal(fileLocationInfo({ maxPasteBytes: 1024 }, true).limit, '1 KB');
+});
+
+test('only a failed or timed out file service can retry, using the same desktop', async () => {
+  const calls = [], changes = [];
+  const location = { permissions: { upload: false, download: true } };
+  const results = [{ state: 'failed' }, { state: 'timeout' }, { state: 'ready', location }];
+  const service = backgroundFiles(async id => {
+    calls.push(id);
+    return results.shift();
+  }, (state, path) => changes.push([state, path]));
+  assert.equal(service.available, false);
+  const pending = service.connect('desktop');
+  assert.equal(service.available, true);
+  assert.equal(service.ready, false);
+  service.retry();
+  await pending;
+  assert.deepEqual(calls, ['desktop']);
+  await service.retry();
+  assert.equal(service.ready, false);
+  await service.retry();
+  assert.equal(service.ready, true);
+  service.retry();
+  assert.deepEqual(calls, ['desktop', 'desktop', 'desktop']);
+  assert.deepEqual(changes.map(([state]) => state), ['loading', 'failed', 'loading', 'timeout', 'loading', 'ready']);
+  assert.equal(changes.at(-1)[1], location);
+});
+
+test('a stale file response cannot enable a disconnected or denied desktop', async () => {
+  const old = Promise.withResolvers();
+  const calls = [], states = [];
+  const service = backgroundFiles(id => {
+    calls.push(id);
+    return id === 'old' ? old.promise : { state: 'denied' };
+  }, state => states.push(state));
+  const pending = service.connect('old');
+  service.reset();
+  assert.equal(service.available, false);
+  await service.connect('new');
+  old.resolve({ state: 'ready', location: { root: '/old' } });
+  await pending;
+  service.retry();
+  assert.equal(service.ready, false);
+  assert.deepEqual(states, ['loading', 'loading', 'denied']);
+  assert.deepEqual(calls, ['old', 'new']);
+});
 
 test('file actions enforce permissions for both single and batch downloads', () => {
   for (const upload of [true, false]) {
@@ -21,6 +74,24 @@ test('servers without permission metadata keep existing transfer controls', () =
   }
 });
 
+test('folder access and upload limits reflect only reported capabilities', () => {
+  assert.equal(fileLocationInfo().label, '');
+  const maxUploadBytes = 8 * 1024 ** 2;
+  const info = (upload, download) => fileLocationInfo({ permissions: { upload, download }, maxUploadBytes });
+  assert.deepEqual(info(true, true), { access: 'read-write', label: '可读写', note: '', limit: '8 MB' });
+  assert.deepEqual(info(false, true), { access: 'read-only', label: '只读', note: '可下载，不能上传或新建文件夹', limit: '' });
+  assert.equal(info(false, false).label, '仅浏览');
+  assert.equal(info(true, false).note, '');
+  const permissions = { upload: true, download: false, list: false };
+  assert.deepEqual(fileLocationInfo({ permissions, maxUploadBytes }),
+    { access: 'upload-only', label: '仅上传', note: '无法查看此目录的内容', limit: '8 MB' });
+  assert.deepEqual(fileActions({ permissions }, true, 2), { upload: true, download: false });
+  assert.equal(fileLocationInfo({ maxUploadBytes }).label, '');
+  assert.equal(formatUploadLimit(1025 * 1024 ** 2), '1025 MB');
+  assert.equal(formatUploadLimit(0), '');
+  assert.deepEqual(fileLocationInfo({ maxUploadBytes: -1 }), fileLocationInfo(undefined));
+});
+
 test('show real Linux and Windows locations while keeping virtual SFTP paths', () => {
   assert.equal(fileLocationPath({ root: '/home/svnc' }), '/home/svnc');
   assert.equal(fileLocationPath({ root: '/home/svnc' }, '/Documents/中文'), '/home/svnc/Documents/中文');
@@ -31,9 +102,9 @@ test('show real Linux and Windows locations while keeping virtual SFTP paths', (
 });
 
 test('custom and older servers do not claim their directory is HOME', () => {
-  assert.match(fileLocationNote({ root: '/home/svnc', home: true }), /HOME/);
-  assert.doesNotMatch(fileLocationNote({ root: '/exchange', home: false }), /HOME/);
-  assert.doesNotMatch(fileLocationNote(undefined), /HOME/);
+  assert.match(fileLocationInfo({ root: '/home/svnc', home: true }).note, /HOME/);
+  assert.doesNotMatch(fileLocationInfo({ root: '/exchange', home: false }).note, /HOME/);
+  assert.doesNotMatch(fileLocationInfo(undefined).note, /HOME/);
 });
 
 test('native and web view drops must land in the active upload panel', () => {

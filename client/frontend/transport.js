@@ -1,4 +1,5 @@
 import { localizeBackendMessage } from './backend-messages.js';
+import { canSavePasswords } from './auth.js';
 
 const defaultPorts = { svnc: 5922, vnc: 5900 };
 
@@ -18,8 +19,11 @@ export function syncTransport(form) {
   for (const row of form.querySelectorAll('[data-ssh-tunnel]')) row.hidden = !tunnel;
   for (const row of form.querySelectorAll('[data-ssh]')) row.hidden = !tunnel;
   for (const row of form.querySelectorAll('[data-user]')) row.hidden = vnc;
-  const canRemember = globalThis.window?.mygo?.platform === 'darwin';
-  fields.storedSSHPassword.disabled = !canRemember;
+  const canRemember = canSavePasswords();
+  for (const field of [fields.storedPassword, fields.storedSSHPassword]) {
+    field.disabled = !canRemember;
+    if (!canRemember) field.checked = false;
+  }
   for (const row of form.querySelectorAll('[data-access-password]')) {
     row.hidden = vnc && !tunnel;
   }
@@ -31,13 +35,12 @@ export function syncTransport(form) {
   fields.sshUser.required = false;
 }
 
-export function setProfile(form, profile, rejectedVNCRevision) {
+export function setProfile(form, profile) {
   const fields = form.elements;
   // A saved profile omits empty credentials. Replace the previous form values
   // so an open Viewer cannot carry another account's credentials into a retry.
   const values = { vncUsername: '', vncPassword: '', storedPassword: false, sshPassword: '', storedSSHPassword: false, ...profile };
   form.dataset.identity = profile.identity || '';
-  if (rejectedVNCRevision === (profile.passwordRef || '')) values.storedPassword = false;
   for (const [key, value] of Object.entries(values)) {
     const field = fields[key];
     if (!field) continue;
@@ -73,12 +76,22 @@ export function profileFromForm(form) {
     identity: plain ? '' : f.identity.value.trim(),
     knownHosts: plain ? '' : f.knownHosts.value.trim(),
     hostKeyAlias: plain ? '' : f.hostKeyAlias.value.trim(),
-    storedPassword: protocol === 'vnc' && f.storedPassword.checked,
+    storedPassword: protocol === 'vnc' && !f.storedPassword.disabled && f.storedPassword.checked,
     vncPassword: protocol === 'vnc' ? f.vncPassword?.value || '' : '',
     vncUsername: f.vncUsername?.value || '',
     sshPassword: !plain ? f.sshPassword?.value || '' : '',
     storedSSHPassword: !plain && !f.storedSSHPassword.disabled && !!f.storedSSHPassword.checked,
   };
+}
+
+// Keep one-time input and rejected credentials local to a connection attempt.
+// A later edit must reflect the saved choices even if authentication failed.
+export function connectionAttempt(form, saved, rejectedVNCRevision) {
+  const profile = profileFromForm(form);
+  form.elements.vncPassword.value = '';
+  form.elements.sshPassword.value = '';
+  if (rejectedVNCRevision === (saved.passwordRef || '')) profile.storedPassword = false;
+  return profile;
 }
 
 export function desktopEndpoint(profile) {

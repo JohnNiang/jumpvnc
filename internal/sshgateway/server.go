@@ -167,10 +167,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn, log *slog.Logger) 
 			var payload []byte
 			if (req.Type == "sftp-location@jumpvnc" || req.Type == "sftp-location@sshvnc") && len(req.Payload) == 0 && s.files != nil {
 				allowed = true
-				payload, _ = json.Marshal(struct {
-					Root string `json:"root"`
-					Home bool   `json:"home"`
-				}{s.cfg.SFTP.Root, s.cfg.SFTP.Home})
+				payload = sftpLocation(s.cfg.SFTP)
 			}
 			if req.WantReply {
 				req.Reply(allowed, payload)
@@ -208,6 +205,28 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn, log *slog.Logger) 
 			channelLog.Info("policy.denied", "reason", "channel_limit")
 		}
 	}
+}
+
+func sftpLocation(cfg config.SFTP) []byte {
+	var location struct {
+		Root        string `json:"root"`
+		Home        bool   `json:"home"`
+		Permissions struct {
+			Upload   bool `json:"upload"`
+			Download bool `json:"download"`
+			List     bool `json:"list"`
+		} `json:"permissions"`
+		MaxUploadBytes int64 `json:"maxUploadBytes,omitempty"`
+	}
+	location.Root, location.Home = cfg.Root, cfg.Home
+	location.Permissions.Upload = cfg.Mode == "read_write" || cfg.Mode == "write_only"
+	location.Permissions.Download = cfg.Mode == "read_write" || cfg.Mode == "read_only"
+	location.Permissions.List = location.Permissions.Download
+	if location.Permissions.Upload {
+		location.MaxUploadBytes = cfg.MaxFileSizeMiB << 20
+	}
+	payload, _ := json.Marshal(location)
+	return payload
 }
 
 type idleConn struct {

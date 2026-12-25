@@ -1,10 +1,41 @@
 import { t } from './i18n.js';
 
+export function backgroundFiles(open, changed) {
+  let session;
+
+  async function load(current) {
+    current.state = 'loading';
+    changed(current.state);
+    let result;
+    try {
+      result = await open(current.id);
+    } catch {
+      result = { state: 'failed' };
+    }
+    if (session !== current) return;
+    current.state = result.state;
+    changed(result.state, result.location);
+  }
+
+  return {
+    get available() { return !!session; },
+    get ready() { return session?.state === 'ready'; },
+    connect(id) {
+      session = { id };
+      return load(session);
+    },
+    retry() {
+      if (session?.state === 'failed' || session?.state === 'timeout') return load(session);
+    },
+    reset() { session = undefined; },
+  };
+}
+
 export function fileActions(location, ready, selectedCount = 0) {
   // Older servers only advertise the location and enforce access on each request.
   return {
     upload: ready && location?.permissions?.upload !== false,
-    download: ready && location?.permissions?.download !== false && selectedCount > 0,
+    download: ready && location?.permissions?.list !== false && location?.permissions?.download !== false && selectedCount > 0,
   };
 }
 
@@ -17,9 +48,36 @@ export function fileLocationPath(location, directory = '/') {
   return root.replace(/[\\/]$/, '') + separator + relative;
 }
 
-export function fileLocationNote(location) {
-  if (!location?.root) return t('viewer.files.note.noRoot');
-  return location.home ? t('viewer.files.note.home') : t('viewer.files.note.default');
+export function formatUploadLimit(bytes) {
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) return '';
+  // Keep non-round limits exact, e.g. 1025 MB must not appear as 1.0 GB.
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (bytes % 1024 === 0 && i < units.length - 1) {
+    bytes /= 1024;
+    i++;
+  }
+  return bytes + ' ' + units[i];
+}
+
+export function fileLocationInfo(location, pasting = false) {
+  const p = location?.permissions;
+  if (p?.upload === false) {
+    return p.download
+      ? { access: 'read-only', label: t('viewer.files.readOnly'), note: t('viewer.files.note.readOnly'), limit: '' }
+      : { access: 'browse-only', label: t('viewer.files.browseOnly'), note: t('viewer.files.note.browseOnly'), limit: '' };
+  }
+  const upload = location?.maxUploadBytes;
+  const paste = pasting && location?.maxPasteBytes;
+  const limit = formatUploadLimit(paste && (!upload || paste < upload) ? paste : upload);
+  let note = '';
+  if (p?.list === false) note = t('viewer.files.noListing');
+  else if (!limit && !location?.root) note = t('viewer.files.note.noRoot');
+  else if (!limit) note = location.home ? t('viewer.files.note.home') : t('viewer.files.note.default');
+  if (!p) return { access: '', label: '', note, limit };
+  return p.download && p.list !== false
+    ? { access: 'read-write', label: t('viewer.files.readWrite'), note, limit }
+    : { access: 'upload-only', label: t('viewer.files.uploadOnly'), note, limit };
 }
 
 export function bindFileDrop(panel, getTarget, confirm) {

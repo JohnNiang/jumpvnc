@@ -9,22 +9,205 @@
 </head>
 <body>
   <span id="connection-status" class="sr-only" aria-live="polite" data-i18n="viewer.status.notConnected">未连接</span>
-  <dialog id="control-center" aria-labelledby="control-title">
-    <h2 id="control-title" data-i18n="viewer.toolbar.controls">工具</h2>
-    <nav class="toolbar" aria-label="桌面工具" data-i18n-aria-label="viewer.toolbar.desktopTools">
-      <button id="sound-toggle" class="tool-button" type="button" title="声音" aria-label="声音" data-i18n-title="viewer.toolbar.sound" data-i18n-aria-label="viewer.toolbar.sound" aria-haspopup="dialog" aria-controls="sound-dialog" aria-expanded="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-4v14l-5-4H3zM16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></svg><span data-i18n="viewer.toolbar.sound">声音</span></button>
-      <button id="clipboard-toggle" class="tool-button" type="button" title="剪贴板" aria-label="剪贴板" data-i18n-title="viewer.toolbar.clipboard" data-i18n-aria-label="viewer.toolbar.clipboard" disabled><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="4" width="14" height="17" rx="2"/><path d="M16 4V2H3v16h4"/></svg><span data-i18n="viewer.toolbar.clipboard">剪贴板</span></button>
-      <button id="settings-toggle" class="tool-button" type="button" title="设置" aria-label="设置" data-i18n-title="viewer.toolbar.settings" data-i18n-aria-label="viewer.toolbar.settings" aria-controls="settings-panel" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m10 3-.6 2.3-2 .9L5.2 5.5 3 9.3l1.7 1.6v2.2L3 14.7l2.2 3.8 2.2-.7 2 .9L10 21h4l.6-2.3 2-.9 2.2.7 2.2-3.8-1.7-1.6v-2.2L21 9.3l-2.2-3.8-2.2.7-2-.9L14 3Z"/><circle cx="12" cy="12" r="3"/></svg><span data-i18n="viewer.toolbar.settings">设置</span></button>
+  <nav id="floating-toolbar" aria-label="桌面工具" data-i18n-aria-label="viewer.toolbar.desktopTools" hidden>
+    <button id="tools-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="control-center" data-i18n-title="viewer.toolbar.drag" data-i18n-aria-label="viewer.toolbar.controls">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m4 0h11M3 17h11m4 0h3M10 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm8 10a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/></svg><span data-i18n="viewer.toolbar.controls">工具</span>
+    </button>
+    <div id="tool-shortcuts" hidden>
+      <hr>
+      <button id="files-toggle" type="button" aria-controls="files-panel" aria-expanded="false" data-i18n-title="viewer.files.title" data-i18n-aria-label="viewer.files.title" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 20V4m-4 4 4-4 4 4m6-4v16m-4-4 4 4 4-4"/></svg><span data-i18n="viewer.files.title">文件传输</span>
+      </button>
+      <button id="clipboard-toggle" type="button" data-i18n-title="viewer.toolbar.clipboard" data-i18n-aria-label="viewer.toolbar.clipboard" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3M9 3h6v4H9z"/></svg><span data-i18n="viewer.toolbar.clipboard">剪贴板</span>
+      </button>
+      <button id="send-secure-attention" type="button" data-i18n-title="viewer.settings.sendCad" data-i18n-aria-label="viewer.settings.sendCad" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15.5h8"/></svg><span>Ctrl+Alt+Del</span>
+      </button>
+      <hr>
+      <button id="toolbar-pin" type="button" aria-pressed="false" data-i18n-title="viewer.toolbar.pin" data-i18n-aria-label="viewer.toolbar.pin">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 3 5 5m-6-4-5 5H6l-2 2 9 9 2-2v-4l5-5M3 21l5.5-5.5"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 3 18 18M3 21l5-5m0-7H6l-2 2 9 9 2-2v-3M12 7l3-3m1-1 5 5m-1 1-3 3"/></svg>
+      </button>
+    </div>
+  </nav>
+  <dialog id="control-center" data-i18n-aria-label="viewer.toolbar.desktopTools" autofocus>
+    <nav id="tool-menu" data-i18n-aria-label="viewer.toolbar.controls">
+      <button type="button" data-pane="quality" aria-controls="tool-options" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM5 21l10-11 6 6M10 8.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0Z"/></svg>
+        <span data-i18n="viewer.settings.quality">画质</span><span class="tool-value"></span>
+      </button>
+      <button type="button" data-pane="window" aria-controls="tool-options" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM12 18v3m-4 0h8"/></svg>
+        <span data-i18n="viewer.toolbar.window">窗口</span><span class="tool-value"></span>
+      </button>
+      <button type="button" data-pane="audio" aria-controls="tool-options" aria-expanded="false" id="sound-toggle" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3zM16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></svg>
+        <span data-i18n="viewer.toolbar.sound">声音</span><span class="tool-value"></span>
+      </button>
+      <button type="button" data-pane="mouse" aria-controls="tool-options" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9a7 7 0 1 1 14 0v6a7 7 0 1 1-14 0ZM12 6v4"/></svg>
+        <span data-i18n="viewer.toolbar.mouse">鼠标</span><span class="tool-value"></span>
+      </button>
+      <hr>
+      <button type="button" data-pane="security" aria-controls="tool-options" aria-expanded="false" id="unlock-toggle" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.5 5.5V11C3.5 16 7 20 12 22c5-2 8.5-6 8.5-11V5.5Z M8 12l2.5 2.5L16 9"/></svg>
+        <span data-i18n="viewer.toolbar.security">安全</span><span class="tool-value"></span>
+      </button>
+      <button type="button" data-pane="info" aria-controls="tool-options" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 11v5m0-9v.2"/></svg>
+        <span data-i18n="viewer.toolbar.info">连接信息</span><span class="tool-value"></span>
+      </button>
+      <button id="exit-fullscreen" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h5V3m13 5h-5V3M8 21v-5H3m13 5v-5h5"/></svg><span data-i18n="viewer.toolbar.exitFull">退出全屏</span></button>
+      <hr>
+      <button id="disconnect" type="button" class="danger" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m-1-8h12m-5-5 5 5-5 5"/></svg><span data-i18n="viewer.settings.disconnect">断开连接</span></button>
     </nav>
+    <section id="tool-options" hidden>
+      <button type="button" id="tool-back" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg><span></span></button>
+      <div data-section="quality" hidden>
+        <select hidden id="quality-profile" aria-describedby="quality-settings">
+          <option value="auto" data-i18n="viewer.settings.qualityAuto">自动</option>
+          <option value="6" data-i18n="viewer.settings.qualityStandard">标准 · 6 Mbps</option>
+          <option value="8" data-i18n="viewer.settings.qualityHD">高清 · 8 Mbps</option>
+          <option value="14" data-i18n="viewer.settings.qualityUltra">超清 · 14 Mbps</option>
+          <option value="sharp" data-i18n="viewer.settings.qualitySharp">文本优先</option>
+        </select>
+        <div id="quality-choices"></div>
+        <hr>
+        <label class="setting-row" id="frame-rate-row" for="frame-rate"><span data-i18n="viewer.settings.frameRate">帧率上限</span>
+          <select id="frame-rate"><option value="0" data-i18n="viewer.settings.qualityAuto">自动</option><option value="15">15 fps</option><option value="30">30 fps</option><option value="60">60 fps</option></select>
+        </label>
+        <p id="quality-settings" class="setting-note"></p>
+      </div>
+      <div data-section="window" hidden>
+        <div id="display-controls" hidden>
+          <button type="button" class="choice" id="fit-window" aria-pressed="true" data-i18n="viewer.display.fit">适应窗口</button>
+          <button type="button" class="choice" id="actual-size" aria-pressed="false" data-i18n="viewer.display.actual">原始尺寸</button>
+          <div class="zoom-row">
+            <span data-i18n="viewer.display.zoom">缩放</span>
+            <button type="button" id="zoom-out" aria-label="缩小" data-i18n-aria-label="viewer.display.out"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg></button>
+            <label class="zoom-value">
+              <input id="zoom-percent" type="number" min="10" max="400" step="1" inputmode="numeric" aria-label="缩放" data-i18n-aria-label="viewer.display.zoom">
+              <span aria-hidden="true">%</span>
+            </label>
+            <button type="button" id="zoom-in" aria-label="放大" data-i18n-aria-label="viewer.display.in"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button>
+          </div>
+          <input id="zoom-slider" type="range" aria-label="缩放" data-i18n-aria-label="viewer.display.zoom">
+          <button type="button" id="pan-desktop" aria-pressed="false" disabled>
+            <span data-i18n="viewer.display.pan">拖动平移</span>
+            <span data-i18n="viewer.display.done">结束平移</span>
+          </button>
+        </div>
+        <hr>
+        <button type="button" id="toggle-fullscreen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h5V3m13 5h-5V3M8 21v-5H3m13 5v-5h5"/></svg><span data-i18n="viewer.toolbar.enterFull">进入全屏</span></button>
+      </div>
+      <div id="sound-controls" data-section="audio" hidden>
+        <label class="sound-row"><span data-i18n="viewer.sound.playRemote">播放远端声音</span><input type="checkbox" role="switch"></label>
+        <label class="sound-row"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3zM16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></svg><input type="range" min="0" max="100" value="75" data-i18n-aria-label="viewer.sound.volume"><output>75%</output></label>
+        <p role="status" class="setting-note" hidden></p>
+      </div>
+      <div data-section="mouse" hidden>
+        <select hidden id="cursor-mode"><option value="auto" data-i18n="viewer.settings.cursorAuto">智能鼠标</option><option value="remote" data-i18n="viewer.settings.cursorRemote">使用被控端鼠标</option><option value="local" data-i18n="viewer.settings.cursorLocal">使用主控端鼠标</option></select>
+        <div id="mouse-choices"></div>
+      </div>
+      <div data-section="security" hidden></div>
+      <div data-section="info" hidden>
+        <p id="connection-endpoint" class="connection-info" data-i18n="viewer.settings.notConnected">尚未连接</p>
+        <p id="connection-backend" class="setting-note"></p>
+        <hr>
+        <p class="setting-row"><span data-i18n="viewer.diagnostics.resolution">分辨率</span><span id="info-resolution"></span></p>
+        <p class="setting-row"><span data-i18n="viewer.toolbar.target">当前目标</span><span id="info-target"></span></p>
+        <button id="show-diagnostics" type="button" data-i18n="viewer.diagnostics.title">网络状态</button>
+      </div>
+    </section>
   </dialog>
-  <dialog id="sound-dialog" aria-label="声音" data-i18n-aria-label="viewer.sound.dialog">
-    <label class="sound-row"><span data-i18n="viewer.sound.playRemote">播放远端声音</span><input type="checkbox" role="switch"></label>
-    <label class="sound-row"><span data-i18n="viewer.sound.volume">音量</span><input type="range" min="0" max="100" value="75"></label>
-    <p role="status" hidden></p>
+  <dialog id="disconnect-confirm" aria-labelledby="disconnect-title">
+    <form method="dialog">
+      <h2 id="disconnect-title" data-i18n="viewer.toolbar.confirm">断开当前连接？</h2>
+      <button value="cancel" autofocus data-i18n="common.cancel">取消</button>
+      <button value="disconnect" data-i18n="viewer.settings.disconnect">断开连接</button>
+    </form>
+  </dialog>
+  <svg class="sr-only" aria-hidden="true">
+    <defs>
+      <symbol id="unlock-lock-icon" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11.5" rx="2.6"/><path d="M7.5 10V7A4.5 4.5 0 0 1 16 5m-4 9.5V17"/></symbol>
+      <symbol id="unlock-settings-icon" viewBox="0 0 24 24"><path d="m10 3-.6 2.3-2 .9L5.2 5.5 3 9.3l1.7 1.6v2.2L3 14.7l2.2 3.8 2.2-.7 2 .9L10 21h4l.6-2.3 2-.9 2.2.7 2.2-3.8-1.7-1.6v-2.2L21 9.3l-2.2-3.8-2.2.7-2-.9L14 3Z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="unlock-close-icon" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    </defs>
+  </svg>
+  <dialog id="unlock-dialog" class="unlock-dock" aria-labelledby="unlock-title" aria-describedby="unlock-owner">
+    <header>
+      <svg aria-hidden="true"><use href="#unlock-lock-icon"/></svg>
+      <h2 class="sr-only" id="unlock-title" data-i18n="viewer.unlock.title">Windows 解锁</h2>
+      <p id="unlock-owner" dir="auto"></p>
+      <button type="button" id="unlock-close" class="icon-button" aria-label="关闭" data-i18n-aria-label="common.close">
+        <svg aria-hidden="true"><use href="#unlock-close-icon"/></svg>
+      </button>
+    </header>
+    <fieldset id="unlock-fields">
+      <label class="setting-row"><span data-i18n="viewer.unlock.auto">连接时自动解锁</span><input id="unlock-auto" type="checkbox" role="switch" aria-describedby="unlock-auto-note"></label>
+      <p class="sr-only" id="unlock-auto-note" data-i18n="viewer.unlock.autoNote">下次连接时使用本机保存的密码。</p>
+      <label class="setting-row"><span data-i18n="viewer.unlock.lock">主动断开时锁屏</span><input id="unlock-lock" type="checkbox" role="switch" aria-describedby="unlock-lock-note"></label>
+      <p class="setting-note" id="unlock-lock-note" data-i18n="viewer.unlock.lockNote">仅锁定本次由 JumpVNC 解锁的桌面。</p>
+      <button type="button" id="unlock-forget" class="subtle" data-i18n="viewer.unlock.forget" hidden>忘记密码</button>
+    </fieldset>
+    <p id="unlock-error" role="alert" hidden></p>
+  </dialog>
+  <dialog id="unlock-prompt" class="unlock-dock" aria-labelledby="unlock-prompt-title" aria-describedby="unlock-name unlock-note">
+    <header>
+      <svg aria-hidden="true"><use href="#unlock-lock-icon"/></svg>
+      <h2 class="sr-only" id="unlock-prompt-title"></h2>
+      <p id="unlock-name" dir="auto"></p>
+      <button type="button" id="unlock-prompt-settings" class="icon-button" aria-haspopup="dialog" aria-controls="unlock-dialog" aria-label="安全设置" data-i18n-aria-label="viewer.unlock.settings">
+        <svg aria-hidden="true"><use href="#unlock-settings-icon"/></svg>
+      </button>
+      <button type="button" id="unlock-cancel" class="icon-button" aria-label="取消" data-i18n-aria-label="common.cancel">
+        <svg aria-hidden="true"><use href="#unlock-close-icon"/></svg>
+      </button>
+    </header>
+    <form id="unlock-form" class="unlock-row" autocomplete="off">
+      <div class="unlock-input">
+        <input id="unlock-password" type="password" placeholder="Windows 密码" data-i18n-placeholder="viewer.connection.windowsPassword" aria-label="Windows 密码" data-i18n-aria-label="viewer.connection.windowsPassword" required maxlength="1024" autocomplete="new-password" autocapitalize="off" spellcheck="false" autocorrect="off" autofocus>
+        <button type="button" id="unlock-reveal" class="icon-button" aria-controls="unlock-password" aria-label="显示密码" data-i18n-aria-label="viewer.unlock.show">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>
+            <path d="m3 3 18 18"/>
+          </svg>
+        </button>
+      </div>
+      <button type="submit" id="unlock-save" class="primary"></button>
+      <p id="unlock-note" class="field-hint"></p>
+      <p id="unlock-prompt-error" role="alert" hidden></p>
+    </form>
+  </dialog>
+  <dialog id="unlock-timeout" class="unlock-dock" aria-labelledby="unlock-timeout-title" aria-describedby="unlock-timeout-detail">
+    <header>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 6.5V12l3.5 2"/></svg>
+      <h2 id="unlock-timeout-title" data-i18n="viewer.unlock.timeoutTitle">解锁超时</h2>
+      <button type="button" id="unlock-timeout-cancel" class="icon-button" aria-label="取消" data-i18n-aria-label="common.cancel" autofocus>
+        <svg aria-hidden="true"><use href="#unlock-close-icon"/></svg>
+      </button>
+    </header>
+    <div class="unlock-row">
+      <p class="field-hint" id="unlock-timeout-detail" data-i18n="viewer.unlock.timeoutDetail">电脑仍处于锁定状态。可重试或手动解锁。</p>
+      <button type="button" id="unlock-retry" class="primary" data-i18n="viewer.unlock.retry">重试</button>
+    </div>
   </dialog>
   <main class="workspace">
     <section class="desktop" aria-label="远程桌面" data-i18n-aria-label="viewer.desktop.label">
       <div id="vnc-screen" hidden></div>
+      <button id="end-pan" type="button" hidden><span data-i18n="viewer.display.done">结束平移</span><kbd>Esc</kbd></button>
+      <div id="unlock-shortcut" hidden>
+        <p id="unlock-message" role="alert" hidden></p>
+        <div class="unlock-dock">
+          <button type="button" id="unlock-quick">
+            <svg aria-hidden="true"><use href="#unlock-lock-icon"/></svg>
+            <span id="unlock-label" data-i18n="viewer.unlock.quick">解锁电脑</span>
+          </button>
+          <button type="button" id="unlock-gear" class="icon-button" aria-haspopup="dialog" aria-controls="unlock-dialog" aria-label="安全设置" data-i18n-aria-label="viewer.unlock.settings">
+            <svg aria-hidden="true"><use href="#unlock-settings-icon"/></svg>
+          </button>
+        </div>
+      </div>
       <div id="connection-overlay" aria-label="连接统计" data-i18n-aria-label="viewer.overlay.connectionStats" role="group" hidden>
         <div><span id="overlay-duration" data-metric>—</span></div>
         <div><span id="overlay-updates" data-metric>—</span> <small data-i18n="viewer.overlay.updateRateUnit">次/秒</small></div>
@@ -37,6 +220,7 @@
           <h2 id="state-title" data-i18n="viewer.state.connecting">正在连接</h2>
           <p id="state-endpoint"></p>
           <p id="state-error" role="alert" hidden></p>
+          <button id="cancel-reconnect" type="button" data-i18n="viewer.state.cancelReconnect" hidden>取消重连</button>
           <div id="state-actions" hidden>
             <button id="reconnect" class="primary" type="button" data-i18n="viewer.state.reconnect">重新连接</button>
             <button id="edit-connection" type="button" data-i18n="viewer.state.connectionSettings">连接设置</button>
@@ -46,64 +230,108 @@
       </div>
     </section>
     <aside id="files-panel" class="side-panel" aria-label="文件传输" data-i18n-aria-label="viewer.files.title" hidden>
+      <div id="files-resize" role="separator" aria-orientation="vertical" aria-controls="files-panel" tabindex="0" aria-valuemin="350" aria-valuenow="350" aria-valuemax="720" data-i18n-aria-label="viewer.files.resize" data-i18n-title="viewer.files.resize"></div>
       <div class="files-heading">
         <div><h2 data-i18n="viewer.files.title">文件传输</h2><span class="files-label">SFTP</span></div>
-        <div class="panel-actions"><button type="button" id="refresh" class="subtle" title="刷新目录" data-i18n-title="viewer.files.refresh" data-i18n="viewer.files.refresh" disabled>刷新</button><button type="button" id="files-close" class="icon-button close-panel" aria-label="关闭文件传输" data-i18n-aria-label="viewer.files.close">×</button></div>
+        <div class="panel-actions">
+          <button type="button" id="refresh" class="icon-button" title="刷新目录" data-i18n-title="viewer.files.refresh" aria-label="刷新目录" data-i18n-aria-label="viewer.files.refresh" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 10A9 9 0 0 0 5.6 5.6L3 8m0-5v5h5M3.2 14a9 9 0 0 0 15.2 4.4L21 16m0 5v-5h-5"/></svg>
+          </button>
+          <button type="button" id="files-close" class="icon-button close-panel" aria-label="关闭文件传输" data-i18n-aria-label="viewer.files.close">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="file-service" hidden>
+        <p id="file-service-message" role="status"></p>
+        <button type="button" id="retry-files" data-i18n="viewer.files.retryService" hidden>重试文件服务</button>
+      </div>
+      <div class="file-actions">
+        <div id="upload-actions">
+          <button type="button" id="upload" data-i18n-title="viewer.files.uploadFiles" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4m-8 0V3m-5.5 5.5L12 3l5.5 5.5"/></svg>
+            <span data-i18n="viewer.files.upload">上传</span>
+          </button>
+          <button type="button" id="upload-options" aria-haspopup="menu" aria-controls="upload-menu" aria-expanded="false" data-i18n-aria-label="viewer.files.uploadOptions" data-i18n-title="viewer.files.uploadOptions" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div id="upload-menu" role="menu" aria-labelledby="upload-options" hidden>
+            <button type="button" id="upload-files" role="menuitem" tabindex="-1" data-i18n="viewer.files.uploadFiles">上传文件</button>
+            <button type="button" id="upload-folder" role="menuitem" tabindex="-1" data-i18n="viewer.files.uploadFolder">上传文件夹</button>
+          </div>
+        </div>
+        <button type="button" id="download" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4M12 3v12m-5-5 5 5 5-5"/></svg>
+          <span id="download-label" data-i18n="viewer.files.download">下载</span>
+        </button>
+        <button type="button" id="mkdir" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6a2 2 0 0 1 2-2h5l2.5 2.5H20a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM12 10v6m-3-3h6"/></svg>
+          <span data-i18n="viewer.files.newFolder">新建文件夹</span>
+        </button>
       </div>
       <div id="file-location" class="file-location" hidden>
-        <span data-i18n="viewer.files.uploadLocation">上传位置</span>
-        <code id="file-location-path"></code>
-        <p id="file-location-note"></p>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 18V6a2 2 0 0 1 2-2h5l2.5 2.5H19a2 2 0 0 1 2 2V9M4 20h14a2 2 0 0 0 2-1.5l2-7H6l-2.1 7A1 1 0 0 1 2 18"/></svg>
+        <bdi id="file-location-path"></bdi>
+        <span id="file-access">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 4v3"/></svg>
+          <span id="file-access-label"></span>
+        </span>
       </div>
       <nav id="breadcrumbs" aria-label="远程目录" data-i18n-aria-label="viewer.files.remoteFolder"></nav>
-      <div class="file-actions">
-        <button type="button" id="upload" class="primary" data-i18n="viewer.files.upload" disabled>上传</button>
-        <button type="button" id="download" data-i18n="viewer.files.download" disabled>下载</button>
-        <button type="button" id="mkdir" data-i18n="viewer.files.newFolder" disabled>新建文件夹</button>
+      <div id="upload-warning" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7v6m0 3v.35"/></svg>
+        <div role="alert">
+          <strong><bdi id="upload-warning-name"></bdi> <span id="upload-warning-title"></span></strong>
+          <span id="upload-warning-count"></span>
+        </div>
+        <button type="button" id="reselect-upload" data-i18n="viewer.files.reselect">重新选择</button>
+      </div>
+      <div id="file-search-bar">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+        <input id="file-search" type="search" autocomplete="off" spellcheck="false" aria-controls="file-list" data-i18n-placeholder="viewer.files.search" data-i18n-aria-label="viewer.files.search">
+        <span id="file-count" role="status"></span>
       </div>
       <div class="list-head">
-        <label class="file-main"><input id="select-all-files" type="checkbox" data-i18n-aria-label="viewer.files.selectAll" disabled><span data-i18n="viewer.files.name">名称</span></label>
-        <span data-i18n="viewer.files.size">大小</span>
+        <div class="file-main">
+          <input id="select-all-files" type="checkbox" data-i18n-aria-label="viewer.files.selectAll" data-i18n-title="viewer.files.selectAll" disabled>
+          <button type="button" data-sort="name" data-i18n="viewer.files.name">名称</button>
+        </div>
+        <button type="button" data-sort="size" data-i18n="viewer.files.size">大小</button>
+        <button type="button" data-sort="modified" data-i18n="viewer.files.modified">修改时间</button>
       </div>
       <div id="file-list" aria-label="文件列表" data-i18n-aria-label="viewer.files.listLabel"></div>
-      <div class="drop-target"><span aria-hidden="true">↑</span><span id="drop-label" data-i18n="viewer.files.dropHere">将文件拖到这里上传</span></div>
-      <footer id="transfer-area" aria-live="polite" hidden>
-        <progress id="progress" hidden></progress>
+      <button type="button" class="drop-target" id="drop-target">
+        <span data-i18n="viewer.files.dropHere">拖入文件或文件夹即可上传</span>
+        <span id="file-location-note" hidden></span>
+        <span id="file-upload-limit" hidden><span data-i18n="viewer.files.uploadLimit">单文件上限</span> <strong id="file-upload-size"></strong></span>
+      </button>
+      <section id="paste-preview" aria-labelledby="paste-count" hidden>
         <div class="transfer-details">
-          <div id="transfer-message"></div>
-          <button type="button" id="cancel-upload" data-i18n="viewer.files.cancelUpload" hidden>取消上传</button>
+          <strong id="paste-count" role="status"></strong>
+          <span id="paste-limit"></span>
         </div>
+        <ul id="paste-files"></ul>
+        <div class="dialog-buttons">
+          <button type="button" id="paste-cancel" data-i18n="common.cancel">取消</button>
+          <button type="button" id="paste-confirm" class="primary" data-i18n="viewer.files.pasteHere" aria-describedby="file-location-path" disabled>粘贴到此处</button>
+        </div>
+      </section>
+      <footer id="transfer-area" hidden>
+        <div class="transfer-details">
+          <div role="status">
+            <strong id="transfer-message"></strong>
+            <span id="transfer-count"></span>
+          </div>
+          <button type="button" id="cancel-transfer" hidden></button>
+          <button type="button" id="retry-transfer" data-i18n="viewer.files.retry" hidden>重试未完成项</button>
+        </div>
+        <progress id="progress" aria-labelledby="transfer-message transfer-count" hidden></progress>
+        <div class="transfer-details" id="transfer-file" hidden>
+          <span id="transfer-name"></span>
+          <span id="transfer-size"></span>
+        </div>
+        <div id="transfer-error" role="alert" hidden></div>
       </footer>
-    </aside>
-    <aside id="settings-panel" class="side-panel" aria-label="设置" data-i18n-aria-label="viewer.settings.title" hidden>
-      <div class="panel-heading"><h2 data-i18n="viewer.settings.title">设置</h2><button id="settings-close" class="icon-button close-panel" type="button" aria-label="关闭设置" data-i18n-aria-label="common.close">×</button></div>
-      <div class="settings-content">
-        <section class="setting-section connection-settings">
-          <h3 data-i18n="viewer.settings.currentConnection">当前连接</h3>
-          <p id="connection-endpoint" class="connection-info" data-i18n="viewer.settings.notConnected">尚未连接</p>
-          <p id="connection-backend" class="setting-note"></p>
-          <button id="send-secure-attention" type="button" data-i18n="viewer.settings.sendCad" disabled>发送 Ctrl+Alt+Del</button>
-        </section>
-        <section class="setting-section">
-          <label class="setting-row" for="quality-profile"><span data-i18n="viewer.settings.quality">画质</span>
-            <select id="quality-profile" aria-describedby="quality-settings">
-              <option value="auto" data-i18n="viewer.settings.qualityAuto">自动</option>
-              <option value="6" data-i18n="viewer.settings.qualityStandard">标准 · 6 Mbps</option>
-              <option value="8" data-i18n="viewer.settings.qualityHD">高清 · 8 Mbps</option>
-              <option value="14" data-i18n="viewer.settings.qualityUltra">超清 · 14 Mbps</option>
-              <option value="sharp" data-i18n="viewer.settings.qualitySharp">文本优先</option>
-            </select>
-          </label>
-          <label class="setting-row" id="frame-rate-row" for="frame-rate"><span data-i18n="viewer.settings.frameRate">帧率上限</span>
-            <select id="frame-rate"><option value="0" data-i18n="viewer.settings.qualityAuto">自动</option><option value="15">15 fps</option><option value="30">30 fps</option><option value="60">60 fps</option></select>
-          </label>
-          <p id="quality-settings" class="setting-note"></p>
-        </section>
-        <section class="setting-section">
-          <label class="setting-row" for="cursor-mode"><span data-i18n="viewer.settings.cursorMode">鼠标模式</span><select id="cursor-mode"><option value="auto" data-i18n="viewer.settings.cursorAuto">智能鼠标</option><option value="remote" data-i18n="viewer.settings.cursorRemote">使用被控端鼠标</option><option value="local" data-i18n="viewer.settings.cursorLocal">使用主控端鼠标</option></select></label>
-        </section>
-      </div>
-      <footer class="settings-footer"><button id="disconnect" class="danger" type="button" data-i18n="viewer.settings.disconnect" hidden>断开连接</button><span id="settings-offline" class="setting-note" data-i18n="viewer.settings.offline">连接后可查看实时信息</span></footer>
     </aside>
   </main>
   <dialog id="session-diagnostics" aria-labelledby="diagnostics-title">
@@ -163,13 +391,13 @@
               <label><span data-i18n="viewer.connection.host">服务器地址</span><input name="host" required autocomplete="off" placeholder="IP 地址或主机名" data-i18n-placeholder="viewer.connection.hostPlaceholder"></label>
               <label><span data-i18n="viewer.connection.port">端口</span><input name="port" type="number" min="1" max="65535" placeholder="5922"></label>
                     <label class="wide" data-access-password><span data-i18n="viewer.connection.sshPassword">SSH 密码</span><input name="sshPassword" type="password" autocomplete="off" placeholder="连接时输入" data-i18n-placeholder="viewer.connection.sshPasswordPlaceholder"></label>
-              <label class="checkbox-row wide" data-access-password><input name="storedSSHPassword" type="checkbox"><span data-i18n="viewer.connection.useSavedSsh">使用已保存的 SSH 密码</span></label>
+              <label class="checkbox-row wide" data-access-password><input name="storedSSHPassword" type="checkbox"><span data-i18n="manager.dialog.saveSshPassword">保存连接密码</span></label>
               <details class="wide connection-advanced">
                 <summary data-i18n="viewer.connection.advanced">高级设置</summary>
                 <div class="fields">
                   <label class="wide" data-user><span data-i18n="viewer.connection.sshUser">SSH 用户名</span><input name="user" placeholder="vncuser" autocomplete="off"></label>
                   <label class="wide" data-vnc hidden><span data-i18n="viewer.connection.vncPassword">VNC 密码</span><input name="vncPassword" type="password" autocomplete="off"></label>
-                  <label id="stored-row" class="checkbox-row wide" hidden><input name="storedPassword" type="checkbox"><span data-i18n="viewer.connection.useSavedVnc">使用本机已保存的 VNC 密码</span></label>
+                  <label class="checkbox-row wide" data-vnc hidden><input name="storedPassword" type="checkbox"><span data-i18n="manager.dialog.saveVncPassword">保存 VNC 密码</span></label>
                   <label class="checkbox-row wide" data-vnc hidden><input name="sshTunnel" type="checkbox"><span data-i18n="viewer.connection.sshTunnel">使用 SSH 隧道</span></label>
                   <label data-ssh-tunnel hidden><span data-i18n="viewer.connection.sshHost">SSH 服务器</span><input name="sshHost" autocomplete="off" disabled></label>
                   <label data-ssh-tunnel hidden><span data-i18n="viewer.connection.sshPort">SSH 端口</span><input name="sshPort" type="number" min="1" max="65535" value="22" disabled></label>
@@ -202,7 +430,7 @@
   </dialog>
   <dialog id="drop-dialog">
     <form method="dialog">
-      <h2 data-i18n="viewer.drop.title">上传文件</h2>
+      <h2 data-i18n="viewer.drop.title">确认上传</h2>
       <p id="drop-destination"></p>
       <ul id="drop-files"></ul>
       <div class="dialog-buttons"><button value="cancel" data-i18n="viewer.drop.cancel">取消</button><button value="upload" class="primary" data-i18n="viewer.drop.upload">上传</button></div>
@@ -228,7 +456,13 @@
         <label class="wide" data-credential="sshPassword"><span data-i18n="viewer.credentials.sshPassword">SSH 密码</span><input name="sshPassword" type="password" autocomplete="current-password"></label>
         <label class="wide" data-credential="vncUsername"><span data-i18n="viewer.credentials.vncUsername">VNC 用户名</span><input name="vncUsername" autocomplete="username"></label>
       </div>
-      <div class="dialog-buttons"><button id="credentials-cancel" type="button" data-i18n="common.cancel">取消</button><button id="credentials-save" type="button" data-i18n="common.save">保存</button><button value="connect" class="primary" data-i18n="viewer.connection.connect">连接</button></div>
+      <footer>
+        <label class="checkbox-row" hidden><input id="credentials-remember" type="checkbox"><span></span></label>
+        <div class="dialog-buttons">
+          <button id="credentials-cancel" type="button" data-i18n="common.cancel">取消</button>
+          <button type="submit" value="connect" class="primary" data-i18n="viewer.connection.connect">连接</button>
+        </div>
+      </footer>
     </form>
   </dialog>
   <script type="module" src="./app.js"></script>

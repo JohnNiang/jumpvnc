@@ -377,14 +377,14 @@ function fillFolders(selected) {
 
 function syncStoredPassword() {
   syncTransport(serverForm);
-  const keys = ['host', 'port', 'user', 'jump', 'identity', 'knownHosts', 'hostKeyAlias', 'vncPort', 'transport'];
+  const keys = ['host', 'port', 'user', 'jump', 'identity', 'knownHosts', 'hostKeyAlias', 'vncPort', 'vncUsername', 'transport'];
   const saved = editingServer?.profile || defaults;
   const current = profileFromForm(serverForm);
-  const matches = saved && keys.every(key =>
+  const matches = saved && current.vncHost === (saved.vncHost || (saved.transport === 'forward' ? '127.0.0.1' : '')) && keys.every(key =>
     String(current[key] ?? '').trim() === String(saved[key] ?? ''));
-  serverForm.elements.vncPassword.placeholder = matches && saved.storedPassword
+  serverForm.elements.vncPassword.placeholder = matches && saved.storedPassword && current.storedPassword
     ? t('manager.password.saved') : t('manager.dialog.vncPasswordPlaceholder');
-  serverForm.elements.sshPassword.placeholder = matches && saved.storedSSHPassword
+  serverForm.elements.sshPassword.placeholder = matches && saved.storedSSHPassword && current.storedSSHPassword
     ? t('manager.password.saved') : t('manager.dialog.sshPasswordPlaceholder');
 }
 
@@ -399,9 +399,9 @@ function showServer(server) {
   if (!server) {
     // The first key selected for a new connection has no saved credentials to invalidate.
     delete serverForm.dataset.identity;
-    serverForm.elements.storedPassword.checked = true;
+    serverForm.elements.storedPassword.checked = platform === 'darwin';
+    serverForm.elements.storedSSHPassword.checked = platform === 'darwin';
   }
-  serverForm.elements.storedSSHPassword.checked = true;
   serverForm.elements.name.value = server?.name || '';
   fillFolders(server ? server.folderId : view === 'folder' ? folderID : '');
   $('server-dialog-title').textContent = server ? t('manager.dialog.editTitle') : t('manager.dialog.addTitle');
@@ -629,7 +629,7 @@ syncLayoutButton();
 $('language').value = getLocale();
 $('language').addEventListener('change', event => setLocale(event.target.value));
 function syncTabLabels() {
-  call('SetTabLabels', t('manager.tabs.library'), t('common.close'), t('viewer.toolbar.controls'), t('viewer.diagnostics.title'), t('viewer.files.title')).catch(console.error);
+  call('SetTabLabels', t('manager.tabs.library'), t('common.close'), t('viewer.diagnostics.title'), t('viewer.files.title')).catch(console.error);
 }
 window.mygo.on('library-titlebar', ({ Left, Right, Height }) => {
   const style = document.documentElement.style;

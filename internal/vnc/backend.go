@@ -28,9 +28,26 @@ type Backend struct {
 // A connection and its login provider must belong to the same desktop process.
 type Desktop struct {
 	*net.TCPConn
-	Login    ConsoleLogin
-	lifetime context.Context
+	Login          ConsoleLogin
+	Control        ConsoleControl
+	ConsoleAccount func() string
+	lifetime       context.Context
 }
+
+// ConsoleControl is scoped to one RFB connection on a Windows service worker.
+// The password slice is borrowed only for the duration of an Unlock call.
+type ConsoleControl func(context.Context, ConsoleOperation, string, []byte) bool
+
+type ConsoleOperation byte
+
+// Wire values shared with the Windows desktop worker.
+const (
+	UnlockSupported ConsoleOperation = 1
+	ConsoleLocked   ConsoleOperation = 2
+	UnlockAccount   ConsoleOperation = 3
+	Unlock          ConsoleOperation = 4
+	Lock            ConsoleOperation = 5
+)
 
 func (d Desktop) Context(parent context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)

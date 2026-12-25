@@ -55,3 +55,36 @@ test('Backspace repeats and focus loss release the key; Option is sent as Alt', 
   client._keyboard._handleKeyUp(event('Alt', 'AltLeft', { location: 1 }));
   assert.deepEqual(sent, [[0xffe9, 'AltLeft', true], [0xffe9, 'AltLeft', false]]);
 });
+
+test('file preview takes focus before physical keyup without leaving Command or Control held', async () => {
+  for (const key of ['Meta', 'Control']) {
+    const { client, sent, event } = fixture();
+    const flags = key === 'Meta' ? { metaKey: true } : { ctrlKey: true };
+    const requests = [];
+    client.beforePaste = async plain => { requests.push(plain); return true; };
+    client._keyboard._handleKeyDown(event(key, key + 'Left', flags));
+    client._keyboard._handleKeyDown(event('v', 'KeyV', flags));
+    // Releasing held keys during paste appends events to the current key queue.
+    while (client._nativeKeyQueue) await client._nativeKeyQueue;
+    assert.deepEqual(requests, [true]);
+    assert.deepEqual(sent, [[0xffe3, 'ControlLeft', true], [0xffe3, 'ControlLeft', false]]);
+    assert.deepEqual(client._keyboard._keyDownList, {});
+  }
+});
+
+test('terminal Command+Shift+V stays on the text-only path with paired remote keys', async () => {
+  const { client, sent, event } = fixture();
+  const requests = [];
+  client.beforePaste = async plain => { requests.push(plain); return plain; };
+  client._keyboard._handleKeyDown(event('Shift', 'ShiftLeft', { shiftKey: true }));
+  client._keyboard._handleKeyDown(event('Meta', 'MetaLeft', { shiftKey: true, metaKey: true }));
+  client._keyboard._handleKeyDown(event('V', 'KeyV', { shiftKey: true, metaKey: true }));
+  client._keyboard._handleKeyUp(event('Meta', 'MetaLeft', { shiftKey: true }));
+  client._keyboard._handleKeyUp(event('Shift', 'ShiftLeft'));
+  await client._nativeKeyQueue;
+  assert.deepEqual(requests, [false]);
+  assert.deepEqual(sent.map(([, code, down]) => [code, down]), [
+    ['ShiftLeft', true], ['ControlLeft', true], ['KeyV', true],
+    ['KeyV', false], ['ControlLeft', false], ['ShiftLeft', false],
+  ]);
+});

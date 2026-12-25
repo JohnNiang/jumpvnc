@@ -10,15 +10,19 @@ const localizedFiles = [
   'index.html',
   'viewer.html',
   'app.js',
+  'floating-toolbar.js',
   'manager.js',
   'auth.js',
   'catalog.js',
   'clipboard.js',
   'file-location.js',
+  'file-list.js',
+  'file-transfer.js',
   'sound-controls.js',
   'transport.js',
   'ultravnc.js',
   'windows-recovery.js',
+  'windows-unlock.js',
 ];
 
 test('both catalogs expose the same complete keys', () => {
@@ -74,6 +78,8 @@ test('switching locale changes t() and restores the default', () => {
 test('backend messages translate exact sources and wrapped errors', () => {
   setLocale('en', { persist: false });
   assert.equal(localizeBackendMessage('已有连接，请先断开'), 'A connection already exists. Disconnect first.');
+  assert.equal(localizeBackendMessage('无权上传文件'), 'You do not have permission to upload files.');
+  assert.equal(localizeBackendMessage('单个文件不能超过 8 MB，请重新选择文件'), 'Each file must be 8 MB or smaller. Choose files again.');
   assert.equal(localizeBackendMessage('连接密码至少需要 8 个字符，最多 1024 字节，且不能包含控制字符'),
     'The connection password must contain at least 8 characters, at most 1024 bytes, and no control characters.');
   assert.equal(localizeBackendMessage('连接已被删除'), 'This connection was deleted.');

@@ -52,7 +52,9 @@ func (s *Server) session(ctx context.Context, incoming ssh.NewChannel, log *slog
 			done := make(chan struct{})
 			defer close(done)
 			go denyRequests(requests, done, log)
-			server := sftp.NewRequestServer(channel, s.files.Handlers(log))
+			handlers, endSession := s.files.Handlers(log)
+			defer endSession()
+			server := sftp.NewRequestServer(channel, handlers)
 			defer server.Close()
 			start := time.Now()
 			log.Info("sftp.session", "event", "start")
@@ -81,6 +83,7 @@ func denyRequests(requests <-chan *ssh.Request, done <-chan struct{}, log *slog.
 }
 
 func rejectRequest(req *ssh.Request, log *slog.Logger) {
+	clear(req.Payload)
 	if req.WantReply {
 		req.Reply(false, nil)
 	}
@@ -100,8 +103,5 @@ func (s *Server) vncSubsystem(ctx context.Context, channel ssh.Channel, requests
 	if req.WantReply && req.Reply(true, nil) != nil {
 		return
 	}
-	done := make(chan struct{})
-	defer close(done)
-	go denyRequests(requests, done, log)
-	s.relayVNC(ctx, channel, backend.TCPConn, log)
+	s.relayVNC(ctx, channel, backend, requests, log)
 }

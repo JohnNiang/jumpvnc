@@ -27,13 +27,13 @@ type Desktop struct {
 }
 
 type Connection struct {
-	Auth         *AuthChallenge    `json:"auth,omitempty"`
-	HostKey      *HostKeyChallenge `json:"hostKey,omitempty"`
-	ID           string            `json:"id"`
-	URL          string            `json:"url"`
-	Password     string            `json:"password,omitempty"`
-	Files        bool              `json:"files"`
-	FileLocation *FileLocation     `json:"fileLocation,omitempty"`
+	Retryable bool              `json:"retryable,omitempty"`
+	Auth      *AuthChallenge    `json:"auth,omitempty"`
+	HostKey   *HostKeyChallenge `json:"hostKey,omitempty"`
+	ID        string            `json:"id"`
+	URL       string            `json:"url"`
+	Password  string            `json:"password,omitempty"`
+	Files     bool              `json:"files"` // SSH supports a separate SFTP attempt after RFB connects.
 }
 
 func (*Desktop) Defaults() Profile { return defaultProfile() }
@@ -74,16 +74,21 @@ func (d *Desktop) Connect(p Profile) (Connection, error) {
 		return Connection{}, err
 	}
 	d.current = s
-	return Connection{ID: s.id, URL: url, Password: password, Files: s.files != nil, FileLocation: s.fileLocation}, nil
+	return Connection{ID: s.id, URL: url, Password: password, Files: s.ssh != nil}, nil
 }
 
-func (d *Desktop) Disconnect() {
+func (d *Desktop) Disconnect() { d.disconnect() }
+
+func (d *Desktop) disconnect() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.current != nil {
-		d.current.close()
-		d.current = nil
+	if d.current == nil {
+		return false
 	}
+	s := d.current
+	s.close()
+	d.current = nil
+	return s.networkLost
 }
 
 func (d *Desktop) active() (*session, error) {
@@ -108,6 +113,9 @@ func (d *Desktop) Mkdir(directory, name string) error {
 	if err != nil {
 		return err
 	}
+	if p := s.fileLocation().Permissions; p != nil && !p.Upload {
+		return errors.New("无权新建文件夹")
+	}
 	if _, err := remotePath(directory); err != nil {
 		return err
 	}
@@ -117,74 +125,102 @@ func (d *Desktop) Mkdir(directory, name string) error {
 	return s.files.Mkdir(path.Join(directory, name))
 }
 
-func (d *Desktop) UploadDialog(ctx context.Context, directory, locale string) (UploadResult, error) {
+func (d *Desktop) uploadDialog(ctx context.Context, directory, locale string, folder bool) (TransferResult, error) {
 	s, err := d.fileSession()
 	if err != nil {
-		return UploadResult{}, err
+		return TransferResult{}, err
+	}
+	if p := s.fileLocation().Permissions; p != nil && !p.Upload {
+		return TransferResult{}, errors.New("无权上传文件")
 	}
 	title := "选择上传文件"
 	if locale == "en" {
 		title = "Choose files to upload"
 	}
+	if folder {
+		title = "选择上传文件夹"
+		if locale == "en" {
+			title = "Choose folders to upload"
+		}
+	}
 	files, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent: mygo.CallerWindow(ctx), Title: title, Multiple: true,
+		Parent: mygo.CallerWindow(ctx), Title: title, Multiple: true, Directory: folder,
 	})
 	if err != nil || len(files) == 0 {
-		return UploadResult{}, err
+		return TransferResult{}, err
 	}
-	return uploadFiles(ctx, s, files, directory, locale)
+	return transferFiles(ctx, s, &transferBatch{paths: files, destination: directory, upload: true}, "", locale)
 }
 
-func (d *Desktop) UploadDrop(ctx context.Context, files []string, directory, locale string) (UploadResult, error) {
+func (d *Desktop) UploadDrop(ctx context.Context, files []string, directory, locale string) (TransferResult, error) {
 	s, err := d.fileSession()
 	if err != nil {
-		return UploadResult{}, err
+		return TransferResult{}, err
 	}
-	return uploadFiles(ctx, s, files, directory, locale)
+	return transferFiles(ctx, s, &transferBatch{paths: files, destination: directory, upload: true}, "", locale)
 }
 
-func uploadFiles(ctx context.Context, s *session, files []string, directory, locale string) (UploadResult, error) {
+func transferFiles(ctx context.Context, s *session, batch *transferBatch, retryID, locale string) (TransferResult, error) {
 	page := mygo.CallerPage(ctx)
-	resolve := func(name string) (uploadChoice, error) {
-		message := fmt.Sprintf("远程文件夹中已存在“%s”", name)
-		buttons := []string{"跳过", "保留两者", "替换"}
-		if locale == "en" {
-			message = fmt.Sprintf("“%s” already exists in the remote folder.", name)
-			buttons = []string{"Skip", "Keep Both", "Replace"}
-		}
-		answer, err := mygo.Dialog.Message(mygo.MessageOptions{
-			Parent: mygo.CallerWindow(ctx), Type: mygo.MessageQuestion, Message: message, Buttons: buttons,
-			DefaultButton: int(skipUpload), CancelButton: int(skipUpload), DestructiveButtons: []int{int(replaceFile)},
-		})
-		return uploadChoice(answer.Button), err
+	prompt := func(name string, moreFiles bool) (uploadChoice, bool, error) {
+		return uploadConflictDialog(mygo.CallerWindow(ctx), locale, name, moreFiles)
 	}
-	return s.uploadFiles(ctx, files, directory, resolve, func(p Progress) { transferProgress.EmitPage(page, p) })
+	return s.runTransfer(ctx, batch, retryID, prompt, func(p Progress) { transferProgress.EmitPage(page, p) })
 }
 
-func (d *Desktop) Download(ctx context.Context, remotes []string, locale string) (int, error) {
+func uploadConflictDialog(parent *mygo.Window, locale, name string, moreFiles bool) (uploadChoice, bool, error) {
+	message := fmt.Sprintf("远程文件夹中已存在“%s”", name)
+	buttons := []string{"跳过", "保留两者", "替换"}
+	checkbox := "对所有冲突应用此操作"
+	if locale == "en" {
+		message = fmt.Sprintf("“%s” already exists in the remote folder.", name)
+		buttons = []string{"Skip", "Keep Both", "Replace"}
+		checkbox = "Apply this action to all conflicts"
+	}
+	if !moreFiles {
+		checkbox = ""
+	}
+	answer, err := mygo.Dialog.Message(mygo.MessageOptions{
+		Parent: parent, Type: mygo.MessageQuestion, Message: message, Buttons: buttons, CheckboxLabel: checkbox,
+		DefaultButton: int(skipUpload), CancelButton: int(skipUpload), DestructiveButtons: []int{int(replaceFile)},
+	})
+	return uploadChoice(answer.Button), answer.CheckboxChecked, err
+}
+
+func (d *Desktop) Download(ctx context.Context, remotes []string, locale string) (TransferResult, error) {
 	s, err := d.fileSession()
 	if err != nil {
-		return 0, err
+		return TransferResult{}, err
+	}
+	if p := s.fileLocation().Permissions; p != nil && (!p.Download || p.List != nil && !*p.List) {
+		return TransferResult{}, errors.New("无权下载文件")
 	}
 	if len(remotes) == 0 {
-		return 0, errors.New("请选择要下载的文件")
+		return TransferResult{}, errors.New("请选择要下载的文件")
 	}
-	batch := len(remotes) > 1
 	for _, remote := range remotes {
 		if _, err := remotePath(remote); err != nil || remote == "/" {
-			return 0, errors.New("请选择要下载的文件")
+			return TransferResult{}, errors.New("请选择要下载的文件")
 		}
-		if name := path.Base(remote); batch && (!filepath.IsLocal(name) || fileName(name) != nil) {
-			return 0, errors.New("文件名无效")
+		if err := validEntryName(path.Base(remote)); err != nil {
+			return TransferResult{}, err
 		}
 	}
-	if !s.busy.CompareAndSwap(false, true) {
-		return 0, errors.New("另一个传输正在进行")
+	if s.transfer.Load() != nil {
+		return TransferResult{}, errors.New("另一个传输正在进行")
 	}
-	defer s.busy.Store(false)
+	// A single directory needs a parent folder, just like a multi-selection.
+	batch := &transferBatch{paths: remotes}
+	if len(remotes) == 1 {
+		info, err := s.files.Lstat(remotes[0])
+		if err != nil {
+			return TransferResult{}, err
+		}
+		batch.folder = info.IsDir()
+		batch.saveFile = !batch.folder
+	}
 	win := mygo.CallerWindow(ctx)
-	var destination string
-	if batch {
+	if !batch.saveFile {
 		title := "选择下载文件夹"
 		if locale == "en" {
 			title = "Choose a download folder"
@@ -193,35 +229,22 @@ func (d *Desktop) Download(ctx context.Context, remotes []string, locale string)
 			Parent: win, Title: title, Directory: true, CreateDirectories: true,
 		})
 		if err != nil || len(folders) == 0 {
-			return 0, err
+			return TransferResult{}, err
 		}
-		destination = folders[0]
+		batch.destination = folders[0]
 	} else {
 		title := "保存远程文件"
 		if locale == "en" {
 			title = "Save remote file"
 		}
-		destination, err = mygo.Dialog.Save(mygo.SaveDialogOptions{
+		batch.destination, err = mygo.Dialog.Save(mygo.SaveDialogOptions{
 			Parent: win, Title: title, DefaultPath: path.Base(remotes[0]), CreateDirectories: true,
 		})
 	}
-	if err != nil || destination == "" {
-		return 0, err
+	if err != nil || batch.destination == "" {
+		return TransferResult{}, err
 	}
-	page := mygo.CallerPage(ctx)
-	for i, remote := range remotes {
-		local := destination
-		if batch {
-			local = filepath.Join(destination, path.Base(remote))
-		}
-		if err := s.download(remote, local, batch, func(p Progress) { transferProgress.EmitPage(page, p) }); err != nil {
-			if batch {
-				return i, fmt.Errorf("已下载 %d 项，%s: %w", i, path.Base(remote), err)
-			}
-			return i, err
-		}
-	}
-	return len(remotes), nil
+	return transferFiles(ctx, s, batch, "", locale)
 }
 
 func (d *Desktop) fileSession() (*session, error) {
@@ -229,7 +252,10 @@ func (d *Desktop) fileSession() (*session, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.files == nil {
+	s.filesMu.Lock()
+	ready := s.files != nil
+	s.filesMu.Unlock()
+	if !ready {
 		return nil, errors.New("文件传输不可用，桌面连接不受影响")
 	}
 	return s, nil

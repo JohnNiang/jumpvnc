@@ -44,7 +44,11 @@ func (h *handler) mutate(r *sftp.Request, overwrite bool) error {
 			if info.IsDir() != (r.Method == "Rmdir") {
 				return os.ErrPermission
 			}
-			return h.fs.root.Remove(name)
+			if err := h.fs.root.Remove(name); err != nil {
+				return err
+			}
+			h.fs.forgetUpload(name)
+			return nil
 		default:
 			target, err := localPath(r.Target)
 			if err != nil || target == "." {
@@ -62,7 +66,12 @@ func (h *handler) mutate(r *sftp.Request, overwrite bool) error {
 					return os.ErrPermission
 				}
 			}
-			return h.fs.root.Rename(name, target)
+			if err := h.fs.root.Rename(name, target); err != nil {
+				return err
+			}
+			h.fs.forgetUpload(name)
+			h.fs.forgetUpload(target)
+			return nil
 		}
 	default:
 		return sftp.ErrSSHFxOpUnsupported

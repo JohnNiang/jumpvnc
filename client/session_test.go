@@ -25,12 +25,12 @@ import (
 
 // Desktop access works independently of SFTP, over either transport.
 func TestDesktopSessionWithoutSFTP(t *testing.T) {
-	for _, transport := range []string{"subsystem", "forward", "", "subsystem_denied", "windows_login", "windows_wrong_host"} {
-		t.Run(transport, func(t *testing.T) { testDesktopSession(t, transport) })
+	for _, transport := range []string{"subsystem", "forward", "", "subsystem_denied", "windows_login", "windows_wrong_host", "windows_owner"} {
+		t.Run(transport, func(t *testing.T) { testDesktopSession(t, transport, nil) })
 	}
 }
 
-func testDesktopSession(t *testing.T, transport string) {
+func testDesktopSession(t *testing.T, transport string, files *fileServiceFixture) {
 	_, hostKey, _ := ed25519.GenerateKey(rand.Reader)
 	host, err := ssh.NewSignerFromKey(hostKey)
 	if err != nil {
@@ -86,6 +86,9 @@ func testDesktopSession(t *testing.T, transport string) {
 		defer conn.Close()
 		go func() {
 			for req := range requests {
+				if files != nil && files.first == "location" && req.Type == "sftp-location@jumpvnc" {
+					continue // Missing metadata reply must not stall desktop heartbeats.
+				}
 				if req.Type == "windows-managed-account@jumpvnc" {
 					loginRequests.Add(1)
 					req.Reply(true, []byte("JumpVNCUser"))
@@ -115,14 +118,29 @@ func testDesktopSession(t *testing.T, transport string) {
 						return
 					}
 					var subsystem struct{ Name string }
-					allowed := request.Type == "subsystem" && ssh.Unmarshal(request.Payload, &subsystem) == nil && subsystem.Name == "vnc" && transport != "subsystem_denied"
+					valid := request.Type == "subsystem" && ssh.Unmarshal(request.Payload, &subsystem) == nil
+					if valid && subsystem.Name == "sftp" && files != nil {
+						files.serve(stream, request)
+						return
+					}
+					allowed := valid && subsystem.Name == "vnc" && transport != "subsystem_denied"
 					request.Reply(allowed, nil)
 					if !allowed {
 						return
 					}
 					subsystems.Add(1)
 				}
-				if transport == "windows_login" {
+				if transport == "windows_owner" {
+					go func() {
+						for req := range requests {
+							ok := false
+							if req.Type == "windows-unlock-supported@jumpvnc" {
+								ok, _ = stream.SendRequest("windows-unlock-owner@jumpvnc", true, ssh.Marshal(consoleAccount{"测试用户"}))
+							}
+							req.Reply(ok, nil)
+						}
+					}()
+				} else if transport == "windows_login" {
 					go func() {
 						for req := range requests {
 							loginRequests.Add(1)
@@ -140,7 +158,7 @@ func testDesktopSession(t *testing.T, transport string) {
 	_, port, _ := net.SplitHostPort(listener.Addr().String())
 	portNumber, _ := strconv.Atoi(port)
 	profile := Profile{Host: "127.0.0.1", Port: portNumber, User: "desktop", Identity: identity, SSHPassword: "test-access-password-A", KnownHosts: hosts, Transport: transport, VNCPort: 5900}
-	if transport == "subsystem_denied" || transport == "windows_login" || transport == "windows_wrong_host" {
+	if transport == "subsystem_denied" || transport == "windows_login" || transport == "windows_wrong_host" || transport == "windows_owner" {
 		profile.Transport = "subsystem"
 	}
 	if profile.Transport == "subsystem" {
@@ -191,6 +209,14 @@ func testDesktopSession(t *testing.T, transport string) {
 	banner := make([]byte, 12)
 	if _, err := io.ReadFull(stream, banner); err != nil || string(banner) != "RFB 003.008\n" {
 		t.Fatalf("desktop bridge: %q, %v", banner, err)
+	}
+	if files != nil {
+		files.check(t, ctx, s)
+	}
+	if transport == "windows_owner" {
+		if s.unlock == nil || s.unlock.fingerprint != ssh.FingerprintSHA256(pinned) || s.consoleOwner() != "测试用户" {
+			t.Fatal("did not negotiate the console owner over the verified desktop channel")
+		}
 	}
 	payload := []byte{0, 255, 128, 42}
 	stream.Write(payload)

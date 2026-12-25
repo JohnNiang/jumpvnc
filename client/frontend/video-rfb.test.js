@@ -19,10 +19,14 @@ function fixture(support = true) {
       return complete;
     }
     _framebufferUpdate() { return this.complete; }
+    _updateContinuousUpdates() {
+      if (this._enabledContinuousUpdates) sent.push({ continuous: true });
+    }
     _disconnect() { this._rfbConnectionState = 'disconnected'; }
     static messages = {
       clientEncodings(sock, list) { sent.push({ list }); },
       fbUpdateRequest(...args) { sent.push({ refresh: args }); },
+      enableContinuousUpdates(sock, enabled) { sent.push({ continuous: enabled }); },
     };
   }
   const client = new (videoRFB(Base, encodings, support))();
@@ -146,6 +150,90 @@ test('audio, incomplete updates and continuous updates never start video prefetc
   client._normalMsg();
   t.mock.timers.tick(33);
   assert.equal(sent.length, 1);
+});
+
+test('background tabs pace normal requests, stop prefetch and refresh the current size on return', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  for (const quality of ['14', 'sharp']) {
+    const { client, sent } = fixture();
+    applyQuality(client, quality, 60);
+    client._normalMsg();
+    sent.length = 0;
+    client.setForeground(false);
+    client._normalMsg();
+    client._normalMsg(); // outstanding replies share one background timer
+    t.mock.timers.tick(499);
+    assert.equal(sent.length, 0);
+    t.mock.timers.tick(1);
+    assert.deepEqual(sent[0].refresh.slice(1), [true, 0, 0, 2560, 1440]);
+    t.mock.timers.tick(2000);
+    assert.equal(sent.length, 1); // no reply, no extra requests
+    client._normalMsg();
+    client._fbWidth = 1920;
+    client._fbHeight = 1080;
+    client.setForeground(true);
+    client.setForeground(true);
+    assert.deepEqual(sent[1].refresh.slice(1), [false, 0, 0, 1920, 1080]);
+    t.mock.timers.tick(500);
+    assert.equal(sent.length, 2);
+    assert.equal(client.videoFps, 60);
+    assert.equal(client.videoMbps, quality === 'sharp' ? 0 : 14);
+    client._normalMsg();
+    assert.equal(sent[2].refresh[1], true);
+    t.mock.timers.tick(17);
+    assert.equal(sent.length, quality === 'sharp' ? 3 : 4);
+    client._disconnect();
+  }
+});
+
+test('a hidden connection handles partial frames and non-video traffic and cancels timers on close', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { client, sent } = fixture();
+  client._rfbConnectionState = 'connecting';
+  client.setForeground(false);
+  client._rfbConnectionState = 'connected';
+  client._sock.type = 255;
+  assert.equal(client._normalMsg(), 'stock');
+  client._sock.type = 0;
+  client.complete = false;
+  assert.equal(client._normalMsg(), false);
+  t.mock.timers.tick(600);
+  assert.equal(sent.length, 0);
+  client._FBU.rects = 1;
+  client._sock.type = 150; // payload, not an EndOfContinuousUpdates message
+  client.complete = true;
+  assert.equal(client._normalMsg(), true);
+  assert.equal(client._sock.headers, 1);
+  t.mock.timers.tick(500);
+  assert.equal(sent.length, 1);
+  client._normalMsg();
+  client._disconnect();
+  t.mock.timers.tick(600);
+  assert.equal(sent.length, 1);
+});
+
+test('continuous updates pause in the background and survive a late disable acknowledgement', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { client, sent } = fixture();
+  client._enabledContinuousUpdates = client._supportsContinuousUpdates = true;
+  client.setForeground(false);
+  assert.deepEqual(sent.shift(), { continuous: false });
+  assert.equal(client._enabledContinuousUpdates, false);
+  client.setForeground(true);
+  assert.equal(sent.shift().refresh[1], false);
+  client._sock.type = 150;
+  client._normalMsg();
+  assert.deepEqual(sent.shift(), { continuous: true });
+  t.mock.timers.tick(1000);
+  assert.equal(sent.length, 0);
+  client.setForeground(false);
+  client._normalMsg();
+  t.mock.timers.tick(500);
+  assert.deepEqual(sent.shift(), { continuous: false });
+  assert.equal(sent.shift().refresh[1], true);
+  client.setForeground(true);
+  assert.deepEqual(sent.shift(), { continuous: true });
+  assert.equal(sent.shift().refresh[1], false);
 });
 
 test('switching modes refreshes every pixel; repeated selection preserves encoder context', () => {

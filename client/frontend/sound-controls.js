@@ -1,16 +1,18 @@
 import { SystemAudioPlayer } from './system-audio.js';
 import { t } from './i18n.js';
 
-export function soundControls(button, dialog) {
-  const toggle = dialog.querySelector('input[type=checkbox]');
-  const volume = dialog.querySelector('input[type=range]');
-  const note = dialog.querySelector('[role=status]');
+export function soundControls(button, panel) {
+  const toggle = panel.querySelector('input[type=checkbox]');
+  const volume = panel.querySelector('input[type=range]');
+  const note = panel.querySelector('[role=status]');
   let desktop, player;
   let requested = false, pendingStops = 0;
 
   function refresh(message = '') {
     button.hidden = !desktop?.audioSupported || typeof AudioContext !== 'function';
     toggle.checked = !!player;
+    button.querySelector('.tool-value').textContent = player ? t('viewer.toolbar.on') : t('viewer.toolbar.off');
+    panel.querySelector('output').textContent = volume.value + '%';
     volume.style.setProperty('--volume', volume.value + '%');
     note.textContent = message;
     note.hidden = !message;
@@ -61,13 +63,6 @@ export function soundControls(button, dialog) {
     else start();
     refresh();
   });
-  button.addEventListener('click', () => {
-    dialog.showModal();
-    button.setAttribute('aria-expanded', 'true');
-  });
-  dialog.addEventListener('close', () => {
-    button.setAttribute('aria-expanded', 'false');
-  });
   function onStatus(event) {
     if (event.detail) { pendingStops = 0; return; }
     if (pendingStops > 0) { pendingStops--; return; }
@@ -83,7 +78,6 @@ export function soundControls(button, dialog) {
       desktop.removeEventListener('audiostream', onStatus);
       desktop.onAudioSamples = undefined;
     }
-    if (dialog.open) dialog.close();
     stop();
     requested = false;
     pendingStops = 0;

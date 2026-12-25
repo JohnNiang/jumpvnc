@@ -6,6 +6,13 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <functional>
+#include <thread>
+#ifdef SVNC_LOCK_SCREEN_PROBE
+int observeLockScreen(const std::atomic<bool>& running);
+#else
+#include "console_unlock.h"
+#endif
 #include <cstdio>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -673,6 +680,16 @@ int wmain(int argc, wchar_t **argv) {
         rfbMarkRectAsModified(s, 0, 0, s->width, s->height);
         fprintf(stderr, "capture.unavailable: waiting for desktop/display recovery\n");
     };
+#ifdef SVNC_LOCK_SCREEN_PROBE
+    std::thread probe;
+    if (consoleCapture)
+        probe = std::thread([] { observeLockScreen(running); });
+#else
+    std::thread control;
+    if (consoleCapture && !viewOnly)
+        control = std::thread(serveConsoleUnlock, options.consoleSession, options.parentPid, options.sasEvent,
+                              sasRequest, std::cref(running));
+#endif
     while (running && rfbIsActive(s)) {
         if (parent && WaitForSingleObject(parent, 0) != WAIT_TIMEOUT)
             break;
@@ -762,6 +779,14 @@ int wmain(int argc, wchar_t **argv) {
         svncAudioPoll(s);
         rfbProcessEvents(s, 1000);
     }
+    running = false;
+#ifdef SVNC_LOCK_SCREEN_PROBE
+    if (probe.joinable())
+        probe.join();
+#else
+    if (control.joinable())
+        control.join();
+#endif
     rfbShutdownServer(s, TRUE);
     rfbScreenCleanup(s);
     closeClipboardOwner();

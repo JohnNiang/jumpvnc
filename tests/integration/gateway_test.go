@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -225,24 +226,36 @@ func TestGatewayPolicies(t *testing.T) {
 
 func TestSFTPLocation(t *testing.T) {
 	for _, request := range []string{"sftp-location@jumpvnc", "sftp-location@sshvnc"} {
-		for _, mode := range []string{"read_write", "disabled"} {
-			t.Run(request+"/"+mode, func(t *testing.T) {
-				client, root, _ := startGateway(t, mode)
+		for _, tc := range []struct {
+			mode        string
+			permissions map[string]bool
+			maxUpload   int64
+		}{
+			{"read_write", map[string]bool{"upload": true, "download": true, "list": true}, 1 << 20},
+			{"read_only", map[string]bool{"upload": false, "download": true, "list": true}, 0},
+			{"write_only", map[string]bool{"upload": true, "download": false, "list": false}, 1 << 20},
+			{"disabled", nil, 0},
+		} {
+			t.Run(request+"/"+tc.mode, func(t *testing.T) {
+				client, root, _ := startGateway(t, tc.mode)
 				ok, data, err := client.SendRequest(request, true, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if mode == "disabled" {
+				if tc.mode == "disabled" {
 					if ok || len(data) != 0 {
 						t.Fatal("disclosed a disabled SFTP directory")
 					}
 					return
 				}
 				var location struct {
-					Root string `json:"root"`
-					Home bool   `json:"home"`
+					Root           string          `json:"root"`
+					Home           bool            `json:"home"`
+					Permissions    map[string]bool `json:"permissions"`
+					MaxUploadBytes int64           `json:"maxUploadBytes"`
 				}
-				if !ok || json.Unmarshal(data, &location) != nil || location.Root != root || location.Home {
+				if !ok || json.Unmarshal(data, &location) != nil || location.Root != root || location.Home ||
+					!maps.Equal(location.Permissions, tc.permissions) || location.MaxUploadBytes != tc.maxUpload {
 					t.Fatalf("unexpected location: %s", data)
 				}
 				if ok, _, err := client.SendRequest(request, true, []byte("invalid")); err != nil || ok {
@@ -340,6 +353,9 @@ func TestSFTPAccessModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer files.Close()
+			if _, err := files.Lstat("/fixture"); err != nil {
+				t.Fatalf("stat known path: %v", err)
+			}
 			f, readErr := files.Open("/fixture")
 			if f != nil {
 				f.Close()
