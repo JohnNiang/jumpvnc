@@ -36,6 +36,13 @@ constexpr const char *kScreenCastIface = "org.freedesktop.portal.ScreenCast";
 constexpr const char *kClipboardIface = "org.freedesktop.portal.Clipboard";
 constexpr const char *kRequestIface = "org.freedesktop.portal.Request";
 constexpr const char *kSessionIface = "org.freedesktop.portal.Session";
+constexpr const char *kScreenSaverBus = "org.freedesktop.ScreenSaver";
+constexpr const char *kScreenSaverIface = "org.freedesktop.ScreenSaver";
+constexpr const char *kGnomeScreenSaverBus = "org.gnome.ScreenSaver";
+constexpr const char *kGnomeScreenSaverIface = "org.gnome.ScreenSaver";
+
+static_assert(kSvncSpaChunkFlagCorrupted == SPA_CHUNK_FLAG_CORRUPTED,
+              "kSvncSpaChunkFlagCorrupted must match SPA_CHUNK_FLAG_CORRUPTED");
 
 constexpr uint32_t kDeviceKeyboard = 1u;
 constexpr uint32_t kDevicePointer = 2u;
@@ -77,18 +84,6 @@ rfbKeySym asciiToggleCaseKeysym(rfbKeySym sym) {
     return 0;
 }
 
-enum class PortalState {
-    Idle,
-    CreatingSession,
-    SelectingDevices,
-    SelectingSources,
-    RequestingClipboard,
-    Starting,
-    OpeningPipeWire,
-    Streaming,
-    Failed,
-};
-
 class PortalBackend final : public DesktopBackend {
 public:
     explicit PortalBackend(std::string stateDir) : stateDir_(std::move(stateDir)) {
@@ -107,12 +102,26 @@ public:
     }
 
     const char *unavailableMessage() const override {
-        return "capture.unavailable: waiting for Wayland portal authorization or PipeWire stream";
+        switch (lifecycle_.state) {
+        case SvncPortalState::Denied:
+            return "capture.unavailable: Wayland desktop sharing authorization denied by user";
+        case SvncPortalState::StoppedByUser:
+            return "capture.unavailable: Wayland desktop sharing stopped by user";
+        case SvncPortalState::SuspendedForLock:
+            return "capture.unavailable: Wayland desktop locked; waiting for unlock";
+        case SvncPortalState::Failed:
+            return "capture.unavailable: Wayland portal session failed";
+        default:
+            return "capture.unavailable: waiting for Wayland portal authorization or PipeWire stream";
+        }
     }
 
     bool isAvailable() const override {
         std::lock_guard<std::mutex> lock(frameMutex_);
-        return portalState_ == PortalState::Streaming && pwStreaming_.load() && !pwError_.load() && hasStagedFrame_;
+        if (lifecycle_.state != SvncPortalState::Streaming || pwError_.load() || !hasStagedFrame_) {
+            return false;
+        }
+        return pwStreaming_.load() || pwIdlePaused_.load() || isResumingFromIdle();
     }
 
     bool init(bool viewOnly, int &width, int &height, std::string &error) override {
@@ -160,6 +169,9 @@ public:
             cursorMode_ = kCursorEmbedded;
         }
 
+        subscribeScreenSaverSignals();
+        lifecycle_.screenLocked = queryScreenLocked();
+
         restoreToken_ = svncReadRestoreToken(tokenPath_);
         if (!beginPortalSession()) {
             error = "Failed to initiate xdg-desktop-portal session.";
@@ -173,8 +185,8 @@ public:
         const uint64_t deadline = svncMonotonicMillis() + 2500;
         while (svncMonotonicMillis() < deadline) {
             if (!pumpDBusNonBlocking()) break;
-            if (portalState_ == PortalState::Failed) break;
-            if (portalState_ == PortalState::Streaming) {
+            if (lifecycle_.state == SvncPortalState::Failed || lifecycle_.state == SvncPortalState::Denied) break;
+            if (lifecycle_.state == SvncPortalState::Streaming) {
                 std::lock_guard<std::mutex> lock(frameMutex_);
                 if (hasStagedFrame_ && stagedWidth_ > 0 && stagedHeight_ > 0) {
                     width = stagedWidth_;
@@ -189,10 +201,17 @@ public:
             poll(&pfd, 1, 25);
         }
 
-        if (portalState_ == PortalState::Failed) {
+        if (lifecycle_.state == SvncPortalState::Failed) {
             error = portalError_.empty() ? "xdg-desktop-portal session failed." : portalError_;
             shutdown();
             return false;
+        }
+        if (lifecycle_.state == SvncPortalState::Denied) {
+            fprintf(stderr,
+                    "portal.denied: desktop sharing cancelled by user; connect a client to request authorization again\n");
+            width = kDefaultPlaceholderWidth;
+            height = kDefaultPlaceholderHeight;
+            return true;
         }
 
         fprintf(stderr, "portal.pending: waiting for desktop sharing authorization\n");
@@ -212,9 +231,15 @@ public:
     }
 
     void shutdown() override {
+        if (!stashedLockRestoreToken_.empty()) {
+            stashedLockRestoreToken_.clear();
+            svncRemoveRestoreToken(tokenPath_);
+        }
         stopPipeWire();
-        closeClipboardRead();
+        invalidatePendingClipboard();
+        outboundClipboardText_.clear();
         clearPortalSlots();
+        clearScreenSaverSlots();
         closePortalSession();
         if (bus_) {
             sd_bus_flush_close_unref(bus_);
@@ -229,38 +254,95 @@ public:
     bool processEvents(rfbScreenInfoPtr screen, std::vector<char> &pixels) override {
         if (!bus_) return false;
         if (!pumpDBusNonBlocking()) return false;
+        if (lifecycle_.expirePendingStopToken(svncMonotonicMillis())) {
+            if (!stashedLockRestoreToken_.empty()) {
+                stashedLockRestoreToken_.clear();
+                svncRemoveRestoreToken(tokenPath_);
+            }
+        }
         pollClipboardRead();
-        svncBroadcastClipboardIfReady(screen, clipboardText_, clipboardDirty_);
-        applyStagedFrame(screen, pixels);
-        applyStagedCursor(screen);
+        svncBroadcastClipboardIfReady(screen, pendingClipboard_.text, pendingClipboard_.dirty);
+        const bool clientsPresent = hasClients_.load() && screen && screen->clientHead != nullptr;
+        if (clientsPresent) {
+            applyStagedFrame(screen, pixels);
+            applyStagedCursor(screen);
+        } else if (lifecycle_.state == SvncPortalState::Streaming && hasInitialFrame_.load() &&
+                   !pwIdlePaused_.load() && pwStream_) {
+            setPipeWireActive(false);
+        }
         return true;
     }
 
     bool capture(rfbScreenInfoPtr screen, std::vector<char> &pixels) override {
-        if (portalState_ == PortalState::Streaming && pwError_.exchange(false)) {
+        // Process D-Bus events first so Session.Closed or ScreenSaver.ActiveChanged
+        // is observed before reacting to any PipeWire error triggered by teardown.
+        if (!pumpDBusNonBlocking()) return false;
+        if (lifecycle_.state == SvncPortalState::Streaming && pwError_.exchange(false)) {
             stopPipeWire();
-            closePortalSession();
+            invalidatePendingClipboard();
+            outboundClipboardText_.clear();
             clearPortalSlots();
-            portalState_ = PortalState::Failed;
-            nextRetryMs_ = svncMonotonicMillis() + 3000;
-        }
-        if (portalState_ == PortalState::Failed || portalState_ == PortalState::Idle) {
-            uint64_t now = svncMonotonicMillis();
-            // Retry automatically if we have a restore token (e.g. after screen unlock);
-            // avoid spamming permission popups repeatedly when no token exists.
-            if (!restoreToken_.empty() && now >= nextRetryMs_) {
-                nextRetryMs_ = now + 5000;
-                beginPortalSession();
+            closePortalSession();
+            const bool locked = lifecycle_.screenLocked || queryScreenLocked();
+            if (locked) {
+                bool stashToken = false;
+                lifecycle_.onSessionClosed(true, svncMonotonicMillis(), stashToken);
+                fprintf(stderr, "portal.locked: PipeWire stream interrupted while screen locked; waiting for unlock\n");
+            } else {
+                lifecycle_.onTechnicalFailure(false, false);
+                fprintf(stderr, "portal.error: PipeWire stream failed; waiting for next client connection\n");
             }
             return false;
         }
+        if (lifecycle_.state != SvncPortalState::Streaming) {
+            return false;
+        }
+        if (pwIdlePaused_.load() && hasClients_.load() && pwStream_) {
+            setPipeWireActive(true);
+        }
         applyStagedFrame(screen, pixels);
-        std::lock_guard<std::mutex> lock(frameMutex_);
-        return portalState_ == PortalState::Streaming && pwStreaming_.load() && hasStagedFrame_;
+        return isAvailable();
     }
 
     void pollCursor(rfbScreenInfoPtr screen) override {
+        if (!hasClients_.load() || !screen || !screen->clientHead) return;
         applyStagedCursor(screen);
+    }
+
+    void onAuthenticatedClientsChanged(unsigned count, bool newClientAuthenticated) override {
+        const bool nowHasClients = (count > 0);
+        const bool hadClients = hasClients_.exchange(nowHasClients);
+
+        if (!nowHasClients) {
+            if (lifecycle_.state == SvncPortalState::Streaming && hasInitialFrame_.load() && pwStream_) {
+                setPipeWireActive(false);
+            }
+            return;
+        }
+
+        if (!hadClients && lifecycle_.state == SvncPortalState::Streaming && pwStream_) {
+            markNeedFullRefresh();
+            setPipeWireActive(true);
+        }
+
+        if (newClientAuthenticated && !svncPortalIsPending(lifecycle_.state) &&
+            lifecycle_.state != SvncPortalState::Streaming) {
+            const bool locked = lifecycle_.screenLocked || queryScreenLocked();
+            if (lifecycle_.onNewAuthenticatedClient(locked)) {
+                if (!stashedLockRestoreToken_.empty()) {
+                    stashedLockRestoreToken_.clear();
+                    svncRemoveRestoreToken(tokenPath_);
+                }
+                fprintf(stderr, "portal.reconnect: requesting desktop sharing authorization for new client\n");
+                if (!beginPortalSession()) {
+                    failPortal("Failed to initiate xdg-desktop-portal session.");
+                }
+            }
+        }
+    }
+
+    bool shouldCloseWaitingClients() override {
+        return lifecycle_.takeCloseWaitingClients();
     }
 
     void releaseKeys(rfbClientPtr cl) override {
@@ -350,9 +432,8 @@ public:
 
     void setClipboardText(const std::string &utf8Text) override {
         if (!clipboardEnabled_ || !bus_ || sessionHandle_.empty()) return;
-        clipboardText_ = utf8Text;
-        clipboardDirty_ = false;
-        closeClipboardRead();
+        outboundClipboardText_ = utf8Text;
+        invalidatePendingClipboard();
 
         sd_bus_message *m = nullptr;
         if (sd_bus_message_new_method_call(bus_, &m, kPortalBusName, kPortalObjectPath,
@@ -380,6 +461,13 @@ public:
     }
 
 private:
+    struct PendingClipboardRead {
+        PortalBackend *backend = nullptr;
+        sd_bus_slot *slot = nullptr;
+        std::string session;
+        uint64_t generation = 0;
+    };
+
     struct PendingClipboardWrite {
         PortalBackend *backend = nullptr;
         sd_bus_slot *slot = nullptr;
@@ -398,8 +486,103 @@ private:
     }
 
     bool canInjectInput() const {
-        return bus_ && hasRemoteDesktop_ && portalState_ == PortalState::Streaming &&
+        return bus_ && hasRemoteDesktop_ && lifecycle_.state == SvncPortalState::Streaming &&
                !sessionHandle_.empty() && pipewireNodeId_ != 0;
+    }
+
+    bool isResumingFromIdle() const {
+        const uint64_t deadline = pwResumeDeadlineMs_.load();
+        return deadline != 0 && svncMonotonicMillis() < deadline;
+    }
+
+    void markNeedFullRefresh() {
+        needFullRefreshOnResume_.store(true);
+        std::lock_guard<std::mutex> lock(frameMutex_);
+        stagedFullDamage_ = true;
+        stagedDamages_.clear();
+    }
+
+    void setPipeWireActive(bool active) {
+        if (!pwLoop_ || !pwStream_) return;
+        pw_thread_loop_lock(pwLoop_);
+        int rc = pw_stream_set_active(pwStream_, active);
+        pw_thread_loop_unlock(pwLoop_);
+        if (rc >= 0) {
+            pwIdlePaused_.store(!active);
+            if (active) {
+                pwResumeDeadlineMs_.store(svncMonotonicMillis() + 2000);
+            } else {
+                pwResumeDeadlineMs_.store(0);
+            }
+        }
+    }
+
+    void subscribeScreenSaverSignals() {
+        if (!bus_) return;
+        sd_bus_match_signal(bus_, &screenSaverSlot_, nullptr, nullptr,
+                            kScreenSaverIface, "ActiveChanged", onScreenSaverActiveChanged, this);
+        sd_bus_match_signal(bus_, &gnomeScreenSaverSlot_, nullptr, nullptr,
+                            kGnomeScreenSaverIface, "ActiveChanged", onScreenSaverActiveChanged, this);
+    }
+
+    void clearScreenSaverSlots() {
+        if (screenSaverSlot_) {
+            sd_bus_slot_unref(screenSaverSlot_);
+            screenSaverSlot_ = nullptr;
+        }
+        if (gnomeScreenSaverSlot_) {
+            sd_bus_slot_unref(gnomeScreenSaverSlot_);
+            gnomeScreenSaverSlot_ = nullptr;
+        }
+    }
+
+    bool queryScreenSaverService(const char *dest, const char *path, const char *iface) {
+        if (!bus_) return false;
+        sd_bus_message *m = nullptr;
+        if (sd_bus_message_new_method_call(bus_, &m, dest, path, iface, "GetActive") < 0) return false;
+        sd_bus_error err = SD_BUS_ERROR_NULL;
+        sd_bus_message *reply = nullptr;
+        int rc = sd_bus_call(bus_, m, 50000 /* 50ms */, &err, &reply);
+        sd_bus_message_unref(m);
+        sd_bus_error_free(&err);
+        if (rc < 0 || !reply) {
+            if (reply) sd_bus_message_unref(reply);
+            return false;
+        }
+        int active = 0;
+        bool ok = sd_bus_message_read(reply, "b", &active) >= 0 && active != 0;
+        sd_bus_message_unref(reply);
+        return ok;
+    }
+
+    bool queryScreenLocked() {
+        if (queryScreenSaverService(kScreenSaverBus, "/org/freedesktop/ScreenSaver", kScreenSaverIface)) return true;
+        if (queryScreenSaverService(kScreenSaverBus, "/ScreenSaver", kScreenSaverIface)) return true;
+        if (queryScreenSaverService(kGnomeScreenSaverBus, "/org/gnome/ScreenSaver", kGnomeScreenSaverIface)) return true;
+        return false;
+    }
+
+    static int onScreenSaverActiveChanged(sd_bus_message *m, void *userdata, sd_bus_error *) {
+        auto *self = static_cast<PortalBackend *>(userdata);
+        int active = 0;
+        if (sd_bus_message_read(m, "b", &active) < 0) return 0;
+        const bool locked = (active != 0);
+        bool promoteStashed = false;
+        const bool shouldRestore = self->lifecycle_.onScreenLockChanged(
+            locked, svncMonotonicMillis(), !self->restoreToken_.empty(),
+            !self->stashedLockRestoreToken_.empty(), promoteStashed);
+        if (promoteStashed) {
+            self->restoreToken_ = std::move(self->stashedLockRestoreToken_);
+            self->stashedLockRestoreToken_.clear();
+            fprintf(stderr, "portal.locked: correlated recent session close with screen lock; preserving token\n");
+        }
+        if (shouldRestore) {
+            fprintf(stderr, "portal.unlock: desktop unlocked; restoring sharing session with saved token\n");
+            if (!self->beginPortalSession()) {
+                self->failPortal("Failed to restore xdg-desktop-portal session after unlock");
+            }
+        }
+        return 0;
     }
 
     void sendFireAndForget(sd_bus_message *m) {
@@ -447,6 +630,23 @@ private:
         }
     }
 
+    void cancelClipboardReadSlot() {
+        if (pendingClipRead_) {
+            if (pendingClipRead_->slot) {
+                sd_bus_slot_unref(pendingClipRead_->slot);
+                pendingClipRead_->slot = nullptr;
+            }
+            delete pendingClipRead_;
+            pendingClipRead_ = nullptr;
+        }
+    }
+
+    void invalidatePendingClipboard() {
+        pendingClipboard_.invalidate();
+        cancelClipboardReadSlot();
+        closeClipboardRead();
+    }
+
     void clearClipboardSlots() {
         if (clipOwnerSlot_) {
             sd_bus_slot_unref(clipOwnerSlot_);
@@ -456,10 +656,7 @@ private:
             sd_bus_slot_unref(clipTransferSlot_);
             clipTransferSlot_ = nullptr;
         }
-        if (clipReadSlot_) {
-            sd_bus_slot_unref(clipReadSlot_);
-            clipReadSlot_ = nullptr;
-        }
+        cancelClipboardReadSlot();
         for (auto *pw : pendingClipWrites_) {
             if (pw->slot) sd_bus_slot_unref(pw->slot);
             delete pw;
@@ -490,6 +687,8 @@ private:
         sessionHandle_.clear();
         pendingSessionToken_.clear();
         clipboardEnabled_ = false;
+        invalidatePendingClipboard();
+        outboundClipboardText_.clear();
         pipewireNodeId_ = 0;
         streamLogicalW_ = 0;
         streamLogicalH_ = 0;
@@ -563,7 +762,7 @@ private:
             sd_bus_message_unref(m);
             return false;
         }
-        portalState_ = PortalState::CreatingSession;
+        lifecycle_.state = SvncPortalState::CreatingSession;
         bool sent = invokePortalAsync(m, onPortalCallError);
         sd_bus_message_unref(m);
         return sent;
@@ -593,7 +792,7 @@ private:
             sd_bus_message_unref(m);
             return false;
         }
-        portalState_ = PortalState::SelectingDevices;
+        lifecycle_.state = SvncPortalState::SelectingDevices;
         bool sent = invokePortalAsync(m, onPortalCallError);
         sd_bus_message_unref(m);
         return sent;
@@ -626,7 +825,7 @@ private:
             sd_bus_message_unref(m);
             return false;
         }
-        portalState_ = PortalState::SelectingSources;
+        lifecycle_.state = SvncPortalState::SelectingSources;
         bool sent = invokePortalAsync(m, onPortalCallError);
         sd_bus_message_unref(m);
         return sent;
@@ -645,7 +844,7 @@ private:
             sd_bus_message_unref(m);
             return false;
         }
-        portalState_ = PortalState::RequestingClipboard;
+        lifecycle_.state = SvncPortalState::RequestingClipboard;
         bool sent = invokePortalAsync(m, onRequestClipboardReply);
         sd_bus_message_unref(m);
         return sent;
@@ -669,7 +868,7 @@ private:
             sd_bus_message_unref(m);
             return false;
         }
-        portalState_ = PortalState::Starting;
+        lifecycle_.state = SvncPortalState::Starting;
         bool sent = invokePortalAsync(m, onPortalCallError);
         sd_bus_message_unref(m);
         return sent;
@@ -688,7 +887,7 @@ private:
             sd_bus_message_unref(m);
             return false;
         }
-        portalState_ = PortalState::OpeningPipeWire;
+        lifecycle_.state = SvncPortalState::OpeningPipeWire;
         bool sent = invokePortalAsync(m, onOpenPipeWireReply);
         sd_bus_message_unref(m);
         return sent;
@@ -739,17 +938,38 @@ private:
             self->failPortal("PipeWire stream setup failed");
             return 0;
         }
-        self->portalState_ = PortalState::Streaming;
+        self->lifecycle_.state = SvncPortalState::Streaming;
         return 0;
+    }
+
+    void clearRestoreToken() {
+        stashedLockRestoreToken_.clear();
+        if (!restoreToken_.empty()) {
+            restoreToken_.clear();
+            svncRemoveRestoreToken(tokenPath_);
+        }
+    }
+
+    void handleAuthorizationDenied(const std::string &reason) {
+        fprintf(stderr, "portal.denied: %s\n", reason.c_str());
+        portalError_ = reason;
+        clearRestoreToken();
+        stopPipeWire();
+        clearPortalSlots();
+        closePortalSession();
+        bool clearToken = false;
+        lifecycle_.onAuthorizationDenied(hasClients_.load(), clearToken);
+        if (clearToken) clearRestoreToken();
     }
 
     void failPortal(const std::string &reason) {
         fprintf(stderr, "portal.error: %s\n", reason.c_str());
         portalError_ = reason;
-        portalState_ = PortalState::Failed;
-        clearCallSlot();
-        clearRequestSlot();
-        nextRetryMs_ = svncMonotonicMillis() + 5000;
+        stopPipeWire();
+        clearPortalSlots();
+        closePortalSession();
+        const bool locked = lifecycle_.screenLocked || queryScreenLocked();
+        lifecycle_.onTechnicalFailure(locked, hasClients_.load());
     }
 
     static int onCreateSessionResponse(sd_bus_message *m, void *userdata, sd_bus_error *) {
@@ -757,7 +977,11 @@ private:
         self->clearRequestSlot();
         uint32_t response = 2;
         if (sd_bus_message_read(m, "u", &response) < 0 || response != 0) {
-            self->failPortal("CreateSession rejected by portal");
+            if (response == 1) {
+                self->handleAuthorizationDenied("CreateSession cancelled by user");
+            } else {
+                self->failPortal("CreateSession rejected by portal");
+            }
             return 0;
         }
         std::string handle;
@@ -811,7 +1035,11 @@ private:
         self->clearRequestSlot();
         uint32_t response = 2;
         if (sd_bus_message_read(m, "u", &response) < 0 || response != 0) {
-            self->failPortal("SelectDevices rejected by portal");
+            if (response == 1) {
+                self->handleAuthorizationDenied("SelectDevices cancelled by user");
+            } else {
+                self->failPortal("SelectDevices rejected by portal");
+            }
             return 0;
         }
         if (!self->sendSelectSources()) self->failPortal("SelectSources call failed");
@@ -823,7 +1051,11 @@ private:
         self->clearRequestSlot();
         uint32_t response = 2;
         if (sd_bus_message_read(m, "u", &response) < 0 || response != 0) {
-            self->failPortal("SelectSources rejected by portal");
+            if (response == 1) {
+                self->handleAuthorizationDenied("SelectSources cancelled by user");
+            } else {
+                self->failPortal("SelectSources rejected by portal");
+            }
             return 0;
         }
         if (self->hasClipboardPortal_) {
@@ -841,14 +1073,10 @@ private:
         self->clearRequestSlot();
         uint32_t response = 2;
         if (sd_bus_message_read(m, "u", &response) < 0 || response != 0) {
-            if (!self->restoreToken_.empty()) {
-                // Saved token may have been revoked or expired; clear it.
-                self->restoreToken_.clear();
-                svncRemoveRestoreToken(self->tokenPath_);
-            }
             if (response == 1) {
-                self->failPortal("Desktop sharing cancelled by user; restart JumpVNC service to prompt again");
+                self->handleAuthorizationDenied("Desktop sharing authorization cancelled by user");
             } else {
+                self->clearRestoreToken();
                 self->failPortal("Portal Start failed");
             }
             return 0;
@@ -967,20 +1195,34 @@ private:
 
     static int onSessionClosed(sd_bus_message *, void *userdata, sd_bus_error *) {
         auto *self = static_cast<PortalBackend *>(userdata);
-        fprintf(stderr, "portal.closed: desktop sharing session closed by compositor\n");
         self->stopPipeWire();
         self->clearPortalSlots();
         self->sessionHandle_.clear();
         self->pendingSessionToken_.clear();
         self->clipboardEnabled_ = false;
+        self->invalidatePendingClipboard();
+        self->outboundClipboardText_.clear();
         self->pipewireNodeId_ = 0;
         self->streamLogicalW_ = 0;
         self->streamLogicalH_ = 0;
         self->grantedDevices_ = 0;
         self->keyOwners_.clear();
         memset(self->buttonOwners_, 0, sizeof(self->buttonOwners_));
-        self->portalState_ = PortalState::Idle;
-        self->nextRetryMs_ = svncMonotonicMillis() + 2000;
+
+        const bool locked = self->lifecycle_.screenLocked || self->queryScreenLocked();
+        bool stashToken = false;
+        self->lifecycle_.onSessionClosed(locked, svncMonotonicMillis(), stashToken);
+        if (stashToken) {
+            if (!self->restoreToken_.empty()) {
+                self->stashedLockRestoreToken_ = std::move(self->restoreToken_);
+                self->restoreToken_.clear();
+            }
+            fprintf(stderr,
+                    "portal.stopped: desktop sharing session closed; stopped capture until explicit reconnect\n");
+        } else {
+            fprintf(stderr,
+                    "portal.locked: desktop sharing session paused while screen is locked; waiting for unlock\n");
+        }
         return 0;
     }
 
@@ -1086,7 +1328,12 @@ private:
             sd_bus_message_exit_container(m);
         }
 
+        // Always invalidate any unsent pending clipboard content and in-flight read
+        // before early returns (e.g. cleared clipboard, non-text MIME, or own selection).
+        self->invalidatePendingClipboard();
         if (isOwner) return 0;
+        self->outboundClipboardText_.clear();
+
         const char *preferred[] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"};
         const char *chosen = nullptr;
         for (const char *p : preferred) {
@@ -1097,16 +1344,18 @@ private:
         }
         if (!chosen) return 0;
 
-        if (self->clipReadSlot_) {
-            sd_bus_slot_unref(self->clipReadSlot_);
-            self->clipReadSlot_ = nullptr;
-        }
+        const uint64_t readGen = self->pendingClipboard_.beginRead();
         sd_bus_message *req = nullptr;
         if (sd_bus_message_new_method_call(self->bus_, &req, kPortalBusName, kPortalObjectPath,
                                            kClipboardIface, "SelectionRead") >= 0) {
             if (sd_bus_message_append(req, "os", self->sessionHandle_.c_str(), chosen) >= 0) {
-                sd_bus_call_async(self->bus_, &self->clipReadSlot_, req, onClipboardReadReply, self, 0);
-                sd_bus_flush(self->bus_);
+                auto *pr = new PendingClipboardRead{self, nullptr, self->sessionHandle_, readGen};
+                if (sd_bus_call_async(self->bus_, &pr->slot, req, onClipboardReadReply, pr, 0) < 0) {
+                    delete pr;
+                } else {
+                    self->pendingClipRead_ = pr;
+                    sd_bus_flush(self->bus_);
+                }
             }
             sd_bus_message_unref(req);
         }
@@ -1114,12 +1363,21 @@ private:
     }
 
     static int onClipboardReadReply(sd_bus_message *m, void *userdata, sd_bus_error *) {
-        auto *self = static_cast<PortalBackend *>(userdata);
-        if (self->clipReadSlot_) {
-            sd_bus_slot_unref(self->clipReadSlot_);
-            self->clipReadSlot_ = nullptr;
+        auto *pr = static_cast<PendingClipboardRead *>(userdata);
+        PortalBackend *self = pr->backend;
+        if (self->pendingClipRead_ == pr) {
+            self->pendingClipRead_ = nullptr;
         }
-        if (sd_bus_message_is_method_error(m, nullptr)) return 0;
+        if (pr->slot) {
+            sd_bus_slot_unref(pr->slot);
+            pr->slot = nullptr;
+        }
+        const bool current = (pr->generation == self->pendingClipboard_.generation) &&
+                             (pr->session == self->sessionHandle_);
+        const uint64_t readGen = pr->generation;
+        delete pr;
+
+        if (!current || sd_bus_message_is_method_error(m, nullptr)) return 0;
         int rawFd = -1;
         if (sd_bus_message_read(m, "h", &rawFd) < 0 || rawFd < 0) return 0;
         int dupFd = fcntl(rawFd, F_DUPFD_CLOEXEC, 0);
@@ -1128,6 +1386,7 @@ private:
         if (flags >= 0) fcntl(dupFd, F_SETFL, flags | O_NONBLOCK);
         self->closeClipboardRead();
         self->clipboardReadFd_ = dupFd;
+        self->clipboardReadGen_ = readGen;
         self->clipboardReadDeadline_ = svncMonotonicMillis() + 2000;
         self->clipboardReadBuf_.clear();
         return 0;
@@ -1153,7 +1412,7 @@ private:
             sd_bus_message_unref(req);
             return 0;
         }
-        auto *pw = new PendingClipboardWrite{self, nullptr, self->sessionHandle_, serial, self->clipboardText_};
+        auto *pw = new PendingClipboardWrite{self, nullptr, self->sessionHandle_, serial, self->outboundClipboardText_};
         if (sd_bus_call_async(self->bus_, &pw->slot, req, onClipboardWriteReply, pw, 0) < 0) {
             delete pw;
         } else {
@@ -1205,6 +1464,7 @@ private:
             close(clipboardReadFd_);
             clipboardReadFd_ = -1;
         }
+        clipboardReadGen_ = 0;
         clipboardReadBuf_.clear();
     }
 
@@ -1221,10 +1481,10 @@ private:
                 clipboardReadBuf_.append(buf, static_cast<size_t>(n));
             } else if (n == 0) {
                 std::string received = std::move(clipboardReadBuf_);
+                const uint64_t readGen = clipboardReadGen_;
                 closeClipboardRead();
                 if (received.size() <= kClipboardLimit && svncValidUTF8(received)) {
-                    clipboardText_ = std::move(received);
-                    clipboardDirty_ = true;
+                    pendingClipboard_.completeRead(readGen, std::move(received));
                 }
                 return;
             } else if (errno == EINTR) {
@@ -1350,6 +1610,10 @@ private:
 
     void stopPipeWire() {
         pwStreaming_.store(false);
+        pwIdlePaused_.store(false);
+        pwResumeDeadlineMs_.store(0);
+        hasInitialFrame_.store(false);
+        needFullRefreshOnResume_.store(false);
         if (pwLoop_) {
             pw_thread_loop_stop(pwLoop_);
         }
@@ -1372,6 +1636,7 @@ private:
         std::lock_guard<std::mutex> lock(frameMutex_);
         hasStagedFrame_ = false;
         stagedDirty_ = false;
+        stagedFullDamage_ = false;
         stagedDamages_.clear();
     }
 
@@ -1388,6 +1653,7 @@ private:
         auto *self = static_cast<PortalBackend *>(data);
         if (state == PW_STREAM_STATE_STREAMING) {
             self->pwStreaming_.store(true);
+            self->pwResumeDeadlineMs_.store(0);
         } else {
             self->pwStreaming_.store(false);
             if (state == PW_STREAM_STATE_ERROR) {
@@ -1463,7 +1729,8 @@ private:
             spa_pod_frame cursorSize{};
             spa_pod_builder_push_choice(&b, &cursorSize, SPA_CHOICE_Range, 0);
             const int32_t cursorMetaMax = static_cast<int32_t>(
-                sizeof(spa_meta_cursor) + sizeof(spa_meta_bitmap) + 384 * 384 * 4);
+                sizeof(spa_meta_cursor) + sizeof(spa_meta_bitmap) +
+                kSvncMaxCursorDimension * kSvncMaxCursorDimension * 4);
             spa_pod_builder_int(&b, cursorMetaMax);
             spa_pod_builder_int(&b, static_cast<int32_t>(sizeof(spa_meta_cursor)));
             spa_pod_builder_int(&b, cursorMetaMax);
@@ -1489,9 +1756,18 @@ private:
         }
         if (!latest) return;
 
+        // When no RFB clients are connected (after the initial frame established geometry),
+        // skip pixel processing and mark a full refresh for the next client reconnect.
+        if (!self->hasClients_.load() && self->hasInitialFrame_.load()) {
+            self->needFullRefreshOnResume_.store(true);
+            pw_stream_queue_buffer(self->pwStream_, latest);
+            return;
+        }
+
         spa_buffer *buf = latest->buffer;
         if (buf && buf->n_datas > 0) {
-            self->handlePipeWireBuffer(buf, dropped > 0);
+            const bool forceFull = (dropped > 0) || self->needFullRefreshOnResume_.exchange(false);
+            self->handlePipeWireBuffer(buf, forceFull);
         }
         pw_stream_queue_buffer(self->pwStream_, latest);
     }
@@ -1566,28 +1842,53 @@ private:
         }
 
         const spa_data &d = buf->datas[0];
-        const bool hasPixelData = !pixelsCorrupted && d.chunk && d.chunk->size > 0;
+        const bool chunkCorrupted = d.chunk && ((d.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0);
+        const bool cursorOnlyBuffer = !pixelsCorrupted && !chunkCorrupted && d.chunk && d.chunk->size == 0;
+        bool invalidPixelFrame = pixelsCorrupted || chunkCorrupted || !d.chunk;
         const uint8_t *srcBase = nullptr;
         void *mapped = nullptr;
         size_t mappedSize = 0;
         int32_t stride = d.chunk ? d.chunk->stride : 0;
         if (stride <= 0) stride = bufW * 4;
 
-        if (hasPixelData && stride >= bufW * 4) {
-            const size_t needed = static_cast<size_t>(d.chunk->offset) + static_cast<size_t>(stride) * bufH;
-            if (needed <= d.maxsize) {
-                if (d.data) {
-                    // PW_STREAM_FLAG_MAP_BUFFERS maps both MemPtr and MemFd directly into d.data.
-                    srcBase = static_cast<const uint8_t *>(d.data) + d.chunk->offset;
-                } else if (d.type == SPA_DATA_MemFd && d.fd >= 0) {
-                    mappedSize = d.maxsize;
-                    mapped = mmap(nullptr, mappedSize, PROT_READ, MAP_SHARED, d.fd, 0);
+        if (!invalidPixelFrame && !cursorOnlyBuffer) {
+            SvncPipeWireFrameBounds bounds{};
+            bounds.bufW = static_cast<uint32_t>(bufW);
+            bounds.bufH = static_cast<uint32_t>(bufH);
+            bounds.cropX = cropX;
+            bounds.cropY = cropY;
+            bounds.cropW = w;
+            bounds.cropH = h;
+            bounds.stride = stride;
+            bounds.chunkOffset = d.chunk->offset;
+            bounds.chunkSize = d.chunk->size;
+            bounds.chunkFlags = d.chunk->flags;
+            bounds.maxSize = d.maxsize;
+            if (!svncValidatePipeWireFrameBounds(bounds)) {
+                invalidPixelFrame = true;
+            } else if (d.data) {
+                // PW_STREAM_FLAG_MAP_BUFFERS maps both MemPtr and MemFd directly into d.data
+                // starting at d.mapoffset.
+                srcBase = static_cast<const uint8_t *>(d.data) + d.chunk->offset;
+            } else if (d.type == SPA_DATA_MemFd && d.fd >= 0) {
+                long rawPageSize = sysconf(_SC_PAGESIZE);
+                size_t pageSize = rawPageSize > 0 ? static_cast<size_t>(rawPageSize) : 4096u;
+                off_t alignedOffset = 0;
+                size_t delta = 0;
+                if (svncComputeMemFdMapWindow(d.mapoffset, d.maxsize, pageSize,
+                                              alignedOffset, delta, mappedSize)) {
+                    mapped = mmap(nullptr, mappedSize, PROT_READ, MAP_SHARED, d.fd, alignedOffset);
                     if (mapped != MAP_FAILED) {
-                        srcBase = static_cast<const uint8_t *>(mapped) + d.chunk->offset;
+                        srcBase = static_cast<const uint8_t *>(mapped) + delta + d.chunk->offset;
                     } else {
                         mapped = nullptr;
+                        invalidPixelFrame = true;
                     }
+                } else {
+                    invalidPixelFrame = true;
                 }
+            } else {
+                invalidPixelFrame = true;
             }
         }
 
@@ -1625,6 +1926,11 @@ private:
                     stagedCursor_.format = cur.format;
                     stagedCursor_.pixels = std::move(cur.pixels);
                 }
+            }
+            if (invalidPixelFrame) {
+                // Skipped invalid/corrupted pixel data: force a full refresh once the next valid frame arrives.
+                stagedFullDamage_ = true;
+                stagedDamages_.clear();
             }
             if (srcBase) {
                 const bool resized = (stagedWidth_ != w || stagedHeight_ != h);
@@ -1664,6 +1970,7 @@ private:
                 }
                 hasStagedFrame_ = true;
                 stagedDirty_ = true;
+                hasInitialFrame_.store(true);
             }
         }
 
@@ -1710,7 +2017,8 @@ private:
         if (cur.posDirty) {
             svncUpdateCursorPosition(screen, cur.x, cur.y);
         }
-        if (cur.shapeDirty && cur.width > 0 && cur.height > 0 && cur.width <= 384 && cur.height <= 384 &&
+        if (cur.shapeDirty && cur.width > 0 && cur.height > 0 &&
+            cur.width <= kSvncMaxCursorDimension && cur.height <= kSvncMaxCursorDimension &&
             cur.pixels.size() == static_cast<size_t>(cur.width) * cur.height * 4) {
             const bool swapRB = isPortalPixelSwapRB(cur.format);
             const bool hasAlpha = (cur.format == SPA_VIDEO_FORMAT_RGBA || cur.format == SPA_VIDEO_FORMAT_BGRA);
@@ -1725,6 +2033,7 @@ private:
     std::string stateDir_;
     std::string tokenPath_;
     std::string restoreToken_;
+    std::string stashedLockRestoreToken_;
     bool viewOnly_ = false;
     bool pwInitialized_ = false;
 
@@ -1732,9 +2041,11 @@ private:
     sd_bus_slot *callSlot_ = nullptr;
     sd_bus_slot *requestSlot_ = nullptr;
     sd_bus_slot *sessionClosedSlot_ = nullptr;
+    sd_bus_slot *screenSaverSlot_ = nullptr;
+    sd_bus_slot *gnomeScreenSaverSlot_ = nullptr;
     sd_bus_slot *clipOwnerSlot_ = nullptr;
     sd_bus_slot *clipTransferSlot_ = nullptr;
-    sd_bus_slot *clipReadSlot_ = nullptr;
+    PendingClipboardRead *pendingClipRead_ = nullptr;
     std::set<PendingClipboardWrite *> pendingClipWrites_;
     std::string senderSanitized_;
     std::string pendingSessionToken_;
@@ -1746,9 +2057,8 @@ private:
     bool hasClipboardPortal_ = false;
     bool clipboardEnabled_ = false;
     uint32_t cursorMode_ = kCursorEmbedded;
-    PortalState portalState_ = PortalState::Idle;
+    SvncPortalLifecycle lifecycle_;
     std::string portalError_;
-    uint64_t nextRetryMs_ = 0;
 
     std::string sessionHandle_;
     uint32_t pipewireNodeId_ = 0;
@@ -1766,6 +2076,11 @@ private:
     spa_video_info_raw pwVideoInfo_{};
     std::atomic<bool> pwStreaming_{false};
     std::atomic<bool> pwError_{false};
+    std::atomic<bool> pwIdlePaused_{false};
+    std::atomic<uint64_t> pwResumeDeadlineMs_{0};
+    std::atomic<bool> hasClients_{false};
+    std::atomic<bool> hasInitialFrame_{false};
+    std::atomic<bool> needFullRefreshOnResume_{false};
 
     // Shared PipeWire -> RFB staging state
     mutable std::mutex frameMutex_;
@@ -1784,10 +2099,11 @@ private:
 
     // Clipboard state
     int clipboardReadFd_ = -1;
+    uint64_t clipboardReadGen_ = 0;
     uint64_t clipboardReadDeadline_ = 0;
     std::string clipboardReadBuf_;
-    std::string clipboardText_;
-    bool clipboardDirty_ = false;
+    SvncPendingClipboard pendingClipboard_;
+    std::string outboundClipboardText_;
 };
 
 const pw_core_events PortalBackend::kPwCoreEvents = [] {

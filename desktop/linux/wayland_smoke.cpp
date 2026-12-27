@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -111,9 +112,277 @@ static void testCursorBounds() {
     expect(!svncValidateCursorMetaBounds(total - 1, cSz, bSz, cSz, 24, 24, 24 * 4, bSz), "truncated pixel data");
     expect(!svncValidateCursorMetaBounds(total, cSz, bSz, cSz - 4, 24, 24, 24 * 4, bSz), "overlapping bitmap_offset");
     expect(!svncValidateCursorMetaBounds(total, cSz, bSz, 0xffffffffu, 24, 24, 24 * 4, bSz), "overflow bitmap_offset");
-    expect(!svncValidateCursorMetaBounds(total, cSz, bSz, cSz, 257, 24, 257 * 4, bSz), "width > 256");
     expect(!svncValidateCursorMetaBounds(total, cSz, bSz, cSz, 24, 24, 24 * 4 - 4, bSz), "stride too small");
     expect(!svncValidateCursorMetaBounds(total, cSz, bSz, cSz, 24, 24, 24 * 4, 0xffffffffu), "overflow pixelOffset");
+
+    // Unified 384x384 cursor boundary checks (256, 257, 384 accepted; 385 rejected).
+    auto checkSquare = [&](uint32_t dim, bool shouldPass, const char *label) {
+        const size_t sz = cSz + bSz + static_cast<size_t>(dim) * dim * 4;
+        expect(svncValidateCursorMetaBounds(sz, cSz, bSz, cSz, dim, dim, static_cast<int32_t>(dim * 4), bSz) == shouldPass,
+               label);
+    };
+    checkSquare(256, true, "cursor 256x256 valid");
+    checkSquare(257, true, "cursor 257x257 valid");
+    checkSquare(384, true, "cursor 384x384 valid");
+    checkSquare(385, false, "cursor 385x385 rejected");
+    expect(!svncValidateCursorMetaBounds(cSz + bSz + 384 * 384 * 4 - 1, cSz, bSz, cSz, 384, 384, 384 * 4, bSz),
+           "cursor 384x384 truncated rejected");
+}
+
+static void testPipeWireFrameBoundsAndMapOffset() {
+    // Tight frame: 10x4, stride=40
+    SvncPipeWireFrameBounds b{};
+    b.bufW = 10;
+    b.bufH = 4;
+    b.cropX = 0;
+    b.cropY = 0;
+    b.cropW = 10;
+    b.cropH = 4;
+    b.stride = 40;
+    b.chunkOffset = 0;
+    b.chunkSize = 160;
+    b.chunkFlags = 0;
+    b.maxSize = 160;
+    size_t req = 0;
+    expect(svncValidatePipeWireFrameBounds(b, &req) && req == 160, "valid tight PipeWire frame");
+
+    // Truncated chunkSize even though maxSize is large enough
+    b.maxSize = 4096;
+    b.chunkSize = 159;
+    expect(!svncValidatePipeWireFrameBounds(b), "truncated chunkSize rejected");
+
+    // Corrupted chunk flag rejected
+    b.chunkSize = 160;
+    b.chunkFlags = kSvncSpaChunkFlagCorrupted;
+    expect(!svncValidatePipeWireFrameBounds(b), "SPA_CHUNK_FLAG_CORRUPTED rejected");
+    b.chunkFlags = 0;
+
+    // Row-end padding: bufW=10 (40B), stride=64 (24B padding per row), 4 rows.
+    // Exact last byte read = 3 * 64 + 10 * 4 = 232 (omitting trailing padding on last row is valid).
+    b.stride = 64;
+    b.maxSize = 256;
+    b.chunkSize = 256;
+    expect(svncValidatePipeWireFrameBounds(b, &req) && req == 232, "padded frame full stride*h valid");
+    b.chunkSize = 232;
+    expect(svncValidatePipeWireFrameBounds(b, &req) && req == 232, "padded frame tight last row valid");
+    b.chunkSize = 231;
+    expect(!svncValidatePipeWireFrameBounds(b), "padded frame truncated by 1 byte rejected");
+
+    // Cropped region with padding and non-zero chunkOffset:
+    // crop=(2, 1, 5, 2), last byte = 2 * 64 + (2 + 5) * 4 = 156
+    b.cropX = 2;
+    b.cropY = 1;
+    b.cropW = 5;
+    b.cropH = 2;
+    b.chunkOffset = 100;
+    b.maxSize = 256; // avail = 156
+    b.chunkSize = 156;
+    expect(svncValidatePipeWireFrameBounds(b, &req) && req == 156, "cropped padded frame at exact buffer boundary");
+    b.maxSize = 255; // avail = 155 < 156
+    expect(!svncValidatePipeWireFrameBounds(b), "cropped frame exceeding maxSize-chunkOffset rejected");
+
+    // Non-zero mapoffset alignment + real memfd_create mmap verification
+    long rawPage = sysconf(_SC_PAGESIZE);
+    size_t pageSize = rawPage > 0 ? static_cast<size_t>(rawPage) : 4096u;
+    off_t alignedOff = 0;
+    size_t delta = 0, mapLen = 0;
+    const uint32_t mapOffset = static_cast<uint32_t>(pageSize + 128);
+    const uint32_t chunkOffset = 64;
+    const uint32_t maxSize = 512;
+    expect(svncComputeMemFdMapWindow(mapOffset, maxSize, pageSize, alignedOff, delta, mapLen), "compute map window");
+    expect(alignedOff == static_cast<off_t>(pageSize) && delta == 128 && mapLen == 128 + maxSize,
+           "unaligned mapoffset splits into page-aligned offset + delta");
+
+    int fd = memfd_create("svnc-pw-mapoff-test", MFD_CLOEXEC);
+    expect(fd >= 0, "memfd_create for mapoffset test");
+    const size_t fileLen = static_cast<size_t>(mapOffset) + maxSize;
+    expect(ftruncate(fd, static_cast<off_t>(fileLen)) == 0, "ftruncate memfd");
+    const uint8_t marker[4] = {0x11, 0x22, 0x33, 0x44};
+    ssize_t wr = pwrite(fd, marker, sizeof(marker), static_cast<off_t>(mapOffset + chunkOffset));
+    expect(wr == 4, "pwrite marker at mapoffset+chunkoffset");
+    void *mapped = mmap(nullptr, mapLen, PROT_READ, MAP_SHARED, fd, alignedOff);
+    close(fd);
+    expect(mapped != MAP_FAILED, "mmap with aligned mapoffset");
+    const uint8_t *srcBase = static_cast<const uint8_t *>(mapped) + delta + chunkOffset;
+    expect(memcmp(srcBase, marker, sizeof(marker)) == 0, "mapped pixel bytes match mapoffset+chunkoffset");
+    munmap(mapped, mapLen);
+}
+
+static void testPendingClipboardState() {
+    SvncPendingClipboard clip;
+    // 1. Copy text, then clear clipboard before client connects
+    uint64_t g1 = clip.beginRead();
+    expect(clip.completeRead(g1, "secret"), "complete initial clipboard read");
+    expect(clip.dirty && clip.text == "secret", "clipboard pending before clear");
+    clip.invalidate(); // cleared or non-text (e.g. image)
+    expect(!clip.dirty && clip.text.empty(), "cleared clipboard drops pending text");
+
+    // 2. Late async read from superseded generation must be ignored
+    uint64_t g2 = clip.beginRead();
+    uint64_t g3 = clip.invalidate(); // image copied while g2 read was still in flight
+    (void)g3;
+    expect(!clip.completeRead(g2, "stale text"), "late read after clear rejected");
+    expect(!clip.dirty && clip.text.empty(), "late read does not restore stale text");
+
+    // 3. New text selection supersedes earlier delayed read
+    uint64_t g4 = clip.beginRead();
+    uint64_t g5 = clip.beginRead();
+    expect(!clip.completeRead(g4, "older"), "older read rejected after newer selection");
+    expect(clip.completeRead(g5, "newer"), "current read accepted");
+    expect(clip.dirty && clip.text == "newer", "current text marked dirty");
+
+    // 4. Client handshaking (dirty still true) when session ends / clipboard clears
+    clip.invalidate();
+    expect(!clip.dirty && clip.text.empty(), "pending text cleared while client handshaking");
+}
+
+static void testWaylandOutputMatching() {
+    SvncWaylandOutputIdentity dp1{"DP-1", "Dell U2720Q", "Dell Inc.", "DELL U2720Q"};
+    SvncWaylandOutputIdentity hdmi1{"HDMI-A-1", "LG UltraFine", "LG", "27MD5KL"};
+    SvncWaylandOutputIdentity dp1Replugged{"DP-1", "Dell U2720Q", "Dell Inc.", "DELL U2720Q"};
+    SvncWaylandOutputIdentity dp1DifferentMonitor{"DP-1", "Samsung G7", "Samsung", "Odyssey G7"};
+    SvncWaylandOutputIdentity unnamed{};
+
+    expect(svncWaylandOutputMatches(dp1, dp1Replugged), "replugged original output matches");
+    expect(!svncWaylandOutputMatches(dp1, hdmi1), "other monitor in dual-monitor setup does not match");
+    expect(!svncWaylandOutputMatches(dp1, dp1DifferentMonitor), "different monitor on same port does not match");
+    expect(!svncWaylandOutputMatches(unnamed, unnamed), "empty output identity never matches");
+
+    // Fallback without wl_output v4 name
+    SvncWaylandOutputIdentity legacyA{"", "", "Dell Inc.", "U2720Q"};
+    SvncWaylandOutputIdentity legacyAReplug{"", "", "Dell Inc.", "U2720Q"};
+    SvncWaylandOutputIdentity legacyB{"", "", "LG", "27MD5KL"};
+    expect(svncWaylandOutputMatches(legacyA, legacyAReplug), "legacy make+model matches");
+    expect(!svncWaylandOutputMatches(legacyA, legacyB), "legacy different make+model does not match");
+}
+
+static void testWaylandAutoFallback() {
+    std::string err;
+
+    // 1. Auto mode: protocols available + direct technical failure -> falls back to Portal ONCE
+    int directCalls = 0, portalCalls = 0;
+    auto sel = svncSelectAndInitWaylandBackend(
+        SvncWaylandBackendMode::Auto, true, true,
+        [] { return true; },
+        [&] {
+            ++directCalls;
+            return SvncWaylandInitAttempt{false, SvncInitFailureKind::Technical, "no SHM format"};
+        },
+        [&] {
+            ++portalCalls;
+            return SvncWaylandInitAttempt{true, SvncInitFailureKind::None, {}};
+        },
+        err);
+    expect(sel == SvncSelectedWaylandBackend::Portal && directCalls == 1 && portalCalls == 1,
+           "auto technical direct failure falls back once to portal");
+
+    // 2. Auto mode: direct rejected/stopped by user -> MUST NOT fall back to Portal
+    directCalls = portalCalls = 0;
+    sel = svncSelectAndInitWaylandBackend(
+        SvncWaylandBackendMode::Auto, true, true,
+        [] { return true; },
+        [&] {
+            ++directCalls;
+            return SvncWaylandInitAttempt{false, SvncInitFailureKind::UserRejected, "stopped by user"};
+        },
+        [&] {
+            ++portalCalls;
+            return SvncWaylandInitAttempt{true, SvncInitFailureKind::None, {}};
+        },
+        err);
+    expect(sel == SvncSelectedWaylandBackend::None && directCalls == 1 && portalCalls == 0,
+           "auto user-rejected direct init does not fall back to portal");
+
+    // 3. Explicit direct mode: technical failure -> respects user override, no Portal fallback
+    directCalls = portalCalls = 0;
+    sel = svncSelectAndInitWaylandBackend(
+        SvncWaylandBackendMode::Direct, true, true,
+        [] { return true; },
+        [&] {
+            ++directCalls;
+            return SvncWaylandInitAttempt{false, SvncInitFailureKind::Technical, "timed out"};
+        },
+        [&] {
+            ++portalCalls;
+            return SvncWaylandInitAttempt{true, SvncInitFailureKind::None, {}};
+        },
+        err);
+    expect(sel == SvncSelectedWaylandBackend::None && directCalls == 1 && portalCalls == 0,
+           "explicit direct mode does not fall back to portal");
+
+    // 4. Explicit portal mode skips direct completely
+    directCalls = portalCalls = 0;
+    sel = svncSelectAndInitWaylandBackend(
+        SvncWaylandBackendMode::Portal, true, true,
+        [] { return true; },
+        [&] {
+            ++directCalls;
+            return SvncWaylandInitAttempt{true, SvncInitFailureKind::None, {}};
+        },
+        [&] {
+            ++portalCalls;
+            return SvncWaylandInitAttempt{true, SvncInitFailureKind::None, {}};
+        },
+        err);
+    expect(sel == SvncSelectedWaylandBackend::Portal && directCalls == 0 && portalCalls == 1,
+           "explicit portal mode skips direct");
+}
+
+static void testPortalLifecyclePolicy() {
+    // 1. User stops sharing while unlocked -> StoppedByUser + stashed token expires after 2s; no auto-resume
+    SvncPortalLifecycle lc;
+    lc.state = SvncPortalState::Streaming;
+    bool stashToken = false;
+    bool promoteStashed = false;
+    lc.onSessionClosed(false, 1000, stashToken);
+    expect(lc.state == SvncPortalState::StoppedByUser && stashToken, "user stop enters StoppedByUser and stashes token");
+    expect(!lc.expirePendingStopToken(2500), "stashed token does not expire before 2s window");
+    expect(lc.expirePendingStopToken(3000), "stashed token expires after 2s window when no lock signal arrived");
+    expect(!lc.onScreenLockChanged(true, 3500, false, false, promoteStashed) && !promoteStashed,
+           "late lock after stop expiry does not promote StoppedByUser");
+    expect(!lc.onScreenLockChanged(false, 5000, false, false, promoteStashed),
+           "unlock does not resume user-stopped session");
+
+    // 2. GNOME lock race: Session.Closed fires ~313ms BEFORE ScreenSaver.ActiveChanged(true)
+    lc = SvncPortalLifecycle{};
+    lc.state = SvncPortalState::Streaming;
+    lc.onSessionClosed(false, 1000, stashToken);
+    expect(lc.state == SvncPortalState::StoppedByUser && stashToken, "initial close stashes token");
+    expect(!lc.onScreenLockChanged(true, 1350, false, true, promoteStashed) && promoteStashed,
+           "ActiveChanged(true) within correlation window promotes to SuspendedForLock and keeps token");
+    expect(lc.state == SvncPortalState::SuspendedForLock, "promoted state is SuspendedForLock");
+    expect(!lc.onNewAuthenticatedClient(true), "no auth prompt while screen locked");
+    expect(lc.onScreenLockChanged(false, 4000, true, false, promoteStashed),
+           "unlock triggers single restore when token exists");
+    expect(!lc.onScreenLockChanged(false, 4100, true, false, promoteStashed),
+           "duplicate unlock does not re-trigger");
+
+    // 3. KDE/standard lock: ActiveChanged(true) arrives BEFORE Session.Closed -> immediate SuspendedForLock
+    lc = SvncPortalLifecycle{};
+    lc.state = SvncPortalState::Streaming;
+    lc.onScreenLockChanged(true, 1000, true, false, promoteStashed);
+    stashToken = true;
+    lc.onSessionClosed(true, 1100, stashToken);
+    expect(lc.state == SvncPortalState::SuspendedForLock && !stashToken, "lock close preserves token immediately");
+    expect(lc.onScreenLockChanged(false, 3000, true, false, promoteStashed), "unlock restores once");
+
+    // 4. Denied within 2.5s (no waiting client) -> Denied, no client close; next client triggers fresh request
+    lc = SvncPortalLifecycle{};
+    lc.state = SvncPortalState::Starting;
+    bool clearToken = false;
+    lc.onAuthorizationDenied(false, clearToken);
+    expect(lc.state == SvncPortalState::Denied && clearToken && !lc.takeCloseWaitingClients(),
+           "early denial enters Denied without closing non-existent clients");
+    expect(lc.onNewAuthenticatedClient(false), "next client reconnect re-requests authorization");
+
+    // 5. Denied after 2.5s timeout (client waiting) -> closes waiting client; reconnect re-requests
+    lc = SvncPortalLifecycle{};
+    lc.state = SvncPortalState::Starting;
+    lc.onAuthorizationDenied(true, clearToken);
+    expect(lc.state == SvncPortalState::Denied && lc.takeCloseWaitingClients(),
+           "late denial closes waiting clients");
+    expect(!lc.takeCloseWaitingClients(), "closeWaitingClients is one-shot");
+    expect(lc.onNewAuthenticatedClient(false), "reconnect after denial re-requests authorization");
 }
 
 static void testRestoreTokenStore() {
@@ -173,8 +442,13 @@ int main() {
     testTransforms();
     testSenderAndPointerMapping();
     testCursorBounds();
+    testPipeWireFrameBoundsAndMapOffset();
+    testPendingClipboardState();
+    testWaylandOutputMatching();
+    testWaylandAutoFallback();
+    testPortalLifecyclePolicy();
     testRestoreTokenStore();
     testNonBlockingWrite();
-    printf("PASS: wayland-smoke (transforms, sender, pointer mapping, cursor bounds, restore token, non-blocking write)\n");
+    printf("PASS: wayland-smoke (transforms, sender, pointer, cursor bounds 384, pipewire bounds/mapoffset, clipboard state, output matching, auto fallback, portal lifecycle, restore token, non-blocking write)\n");
     return 0;
 }

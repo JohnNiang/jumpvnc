@@ -2,6 +2,7 @@
 // Linux desktop adapter (X11 and Wayland). SSH, authorization, audit and file transfer belong to the Go Agent.
 #include "backend.h"
 #include "h264_bridge.h"
+#include "wayland_helpers.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <climits>
@@ -140,57 +141,97 @@ static std::string parentDir(const std::string &path) {
 
 static const char *displayKind = "x11";
 
-static std::unique_ptr<DesktopBackend> selectBackend(bool isWayland, const std::string &stateDir, std::string &error) {
+static bool initDesktopBackend(bool isWayland, const std::string &stateDir,
+                               int &width, int &height, std::string &error) {
     (void)stateDir;
-    (void)error;
     if (!isWayland) {
         displayKind = "x11";
-        return createX11Backend();
+        auto candidate = createX11Backend();
+        if (!candidate->init(viewOnly, width, height, error)) {
+            return false;
+        }
+        backend = std::move(candidate);
+        return true;
     }
+
     const char *overrideMode = getenv("SVNC_WAYLAND_BACKEND");
-    bool forcePortal = overrideMode && !strcmp(overrideMode, "portal");
-    bool forceDirect = overrideMode && (!strcmp(overrideMode, "wlr") || !strcmp(overrideMode, "direct"));
-    if (overrideMode && *overrideMode && !forcePortal && !forceDirect && strcmp(overrideMode, "auto") != 0) {
+    bool unknownMode = false;
+    SvncWaylandBackendMode mode = svncParseWaylandBackendMode(overrideMode, &unknownMode);
+    if (unknownMode) {
         fprintf(stderr, "wayland.backend: ignoring unknown SVNC_WAYLAND_BACKEND=%s\n", overrideMode);
     }
 
-    if (forceDirect) {
 #ifdef SVNC_HAVE_WAYLAND
-        displayKind = "wayland";
-        return createWaylandBackend();
+    constexpr bool haveDirect = true;
 #else
-        error = "SVNC_WAYLAND_BACKEND=direct requested, but this build was compiled without native Wayland support.";
-        return nullptr;
+    constexpr bool haveDirect = false;
 #endif
-    }
-    if (forcePortal) {
 #ifdef SVNC_HAVE_PORTAL
-        displayKind = "wayland-portal";
-        return createPortalBackend(stateDir);
+    constexpr bool havePortal = true;
 #else
-        error = "SVNC_WAYLAND_BACKEND=portal requested, but this build was compiled without Portal/PipeWire support.";
-        return nullptr;
+    constexpr bool havePortal = false;
 #endif
-    }
 
+    auto supportsDirect = []() -> bool {
 #ifdef SVNC_HAVE_WAYLAND
-    if (waylandSupportsDirectCapture(viewOnly)) {
-        displayKind = "wayland";
-        return createWaylandBackend();
-    }
-#endif
-#ifdef SVNC_HAVE_PORTAL
-    displayKind = "wayland-portal";
-    return createPortalBackend(stateDir);
-#endif
-#ifdef SVNC_HAVE_WAYLAND
-    displayKind = "wayland";
-    return createWaylandBackend();
+        return waylandSupportsDirectCapture(viewOnly);
 #else
-    (void)stateDir;
-    error = "This build does not include Wayland support.";
-    return nullptr;
+        return false;
 #endif
+    };
+
+    auto tryDirect = [&]() -> SvncWaylandInitAttempt {
+        SvncWaylandInitAttempt attempt{};
+#ifdef SVNC_HAVE_WAYLAND
+        auto candidate = createWaylandBackend();
+        int w = 0, h = 0;
+        if (candidate->init(viewOnly, w, h, attempt.error)) {
+            width = w;
+            height = h;
+            displayKind = "wayland";
+            backend = std::move(candidate);
+            attempt.ok = true;
+            return attempt;
+        }
+        attempt.failure = candidate->initRejectedByUser()
+                              ? SvncInitFailureKind::UserRejected
+                              : SvncInitFailureKind::Technical;
+        if (mode == SvncWaylandBackendMode::Auto && havePortal &&
+            attempt.failure == SvncInitFailureKind::Technical) {
+            fprintf(stderr, "wayland.fallback: native Wayland init failed (%s); trying Portal backend\n",
+                    attempt.error.c_str());
+        }
+#else
+        attempt.failure = SvncInitFailureKind::Technical;
+        attempt.error = "Native Wayland support is not enabled in this build.";
+#endif
+        return attempt;
+    };
+
+    auto tryPortal = [&]() -> SvncWaylandInitAttempt {
+        SvncWaylandInitAttempt attempt{};
+#ifdef SVNC_HAVE_PORTAL
+        auto candidate = createPortalBackend(stateDir);
+        int w = 0, h = 0;
+        if (candidate->init(viewOnly, w, h, attempt.error)) {
+            width = w;
+            height = h;
+            displayKind = "wayland-portal";
+            backend = std::move(candidate);
+            attempt.ok = true;
+            return attempt;
+        }
+        attempt.failure = SvncInitFailureKind::Technical;
+#else
+        attempt.failure = SvncInitFailureKind::Technical;
+        attempt.error = "Portal/PipeWire support is not enabled in this build.";
+#endif
+        return attempt;
+    };
+
+    SvncSelectedWaylandBackend selected = svncSelectAndInitWaylandBackend(
+        mode, haveDirect, havePortal, supportsDirect, tryDirect, tryPortal, error);
+    return selected != SvncSelectedWaylandBackend::None && backend != nullptr;
 }
 
 int main(int argc, char **argv) {
@@ -220,17 +261,10 @@ int main(int argc, char **argv) {
     const char *session = getenv("XDG_SESSION_TYPE");
     const char *waylandDisplay = getenv("WAYLAND_DISPLAY");
     const bool isWayland = (session && !strcmp(session, "wayland")) || (waylandDisplay && *waylandDisplay);
-    std::string selectError;
-    backend = selectBackend(isWayland, parentDir(opts.passwordFile), selectError);
-    if (!backend) {
-        fprintf(stderr, "%s\n", selectError.empty() ? "This build does not include Wayland support." : selectError.c_str());
-        return 2;
-    }
-
     int width = 0, height = 0;
     std::string initError;
-    if (!backend->init(viewOnly, width, height, initError)) {
-        fprintf(stderr, "%s\n", initError.c_str());
+    if (!initDesktopBackend(isWayland, parentDir(opts.passwordFile), width, height, initError)) {
+        fprintf(stderr, "%s\n", initError.empty() ? "Failed to initialize desktop backend." : initError.c_str());
         backend.reset();
         return 2;
     }
@@ -291,39 +325,78 @@ int main(int argc, char **argv) {
     uint64_t nextCapture = 0, nextCursor = 0;
     bool captureReady = backend->isAvailable();
     desktopAvailable = captureReady;
+    unsigned activeAuthenticatedClients = 0;
+    backend->onAuthenticatedClientsChanged(0, false);
+
+    auto markUnavailableAndBlank = [&]() {
+        auto cit = rfbGetClientIterator(screen);
+        while (auto cl = rfbClientIteratorNext(cit)) releaseKeys(cl);
+        rfbReleaseClientIterator(cit);
+        std::fill(pixels.begin(), pixels.end(), 0);
+        rfbMarkRectAsModified(screen, 0, 0, screen->width, screen->height);
+        fprintf(stderr, "%s\n", backend->unavailableMessage());
+        captureReady = false;
+        desktopAvailable = false;
+    };
+
     while (running && rfbIsActive(screen)) {
         if (!backend->processEvents(screen, pixels)) {
             fprintf(stderr, "Display server connection lost.\n");
             break;
         }
+        if (backend->shouldCloseWaitingClients()) {
+            fprintf(stderr, "%s\n", backend->unavailableMessage());
+            auto cit = rfbGetClientIterator(screen);
+            while (auto cl = rfbClientIteratorNext(cit)) {
+                releaseKeys(cl);
+                rfbCloseClient(cl);
+            }
+            rfbReleaseClientIterator(cit);
+            std::fill(pixels.begin(), pixels.end(), 0);
+            captureReady = false;
+            desktopAvailable = false;
+        } else if (!backend->isAvailable() && captureReady) {
+            markUnavailableAndBlank();
+        }
         uint64_t now = svncMonotonicMillis();
+        unsigned readyClients = 0;
+        bool newAuthenticated = false;
         auto it = rfbGetClientIterator(screen);
         while (auto cl = rfbClientIteratorNext(it)) {
+            if (cl->sock == RFB_INVALID_SOCKET) continue;
             auto state = static_cast<ClientInput *>(cl->clientData);
-            if (state && cl->state != rfbClientRec::RFB_NORMAL && now - state->created > 10000) rfbCloseClient(cl);
+            if (!state) continue;
+            if (cl->state == rfbClientRec::RFB_NORMAL) {
+                ++readyClients;
+                if (!state->authenticated) {
+                    state->authenticated = true;
+                    newAuthenticated = true;
+                }
+            } else if (now - state->created > 10000) {
+                rfbCloseClient(cl);
+            }
         }
         rfbReleaseClientIterator(it);
-        if (screen->clientHead && now >= nextCapture) {
+        if (readyClients != activeAuthenticatedClients || newAuthenticated) {
+            activeAuthenticatedClients = readyClients;
+            backend->onAuthenticatedClientsChanged(readyClients, newAuthenticated);
+        }
+        if (activeAuthenticatedClients > 0 && now >= nextCapture) {
             nextCapture = now + (captureReady ? 33 : 250);
             bool available = backend->capture(screen, pixels);
             if (!available && captureReady) {
-                it = rfbGetClientIterator(screen);
-                while (auto cl = rfbClientIteratorNext(it)) releaseKeys(cl);
-                rfbReleaseClientIterator(it);
-                std::fill(pixels.begin(), pixels.end(), 0);
-                rfbMarkRectAsModified(screen, 0, 0, screen->width, screen->height);
-                fprintf(stderr, "%s\n", backend->unavailableMessage());
+                markUnavailableAndBlank();
             } else if (available && !captureReady) {
                 fprintf(stderr, "capture.recovered: desktop capture active\n");
+                captureReady = true;
+                desktopAvailable = true;
             }
-            captureReady = available;
-            desktopAvailable = available;
         }
-        if (screen->clientHead && now >= nextCursor) {
+        if (activeAuthenticatedClients > 0 && now >= nextCursor) {
             nextCursor = now + 33;
             backend->pollCursor(screen);
         }
-        rfbProcessEvents(screen, 1000); // A single owner for display APIs, LibVNCServer and framebuffer memory.
+        rfbProcessEvents(screen, (activeAuthenticatedClients > 0 || screen->clientHead) ? 1000 : 25000); // A single owner for display APIs, LibVNCServer and framebuffer memory.
     }
     rfbShutdownServer(screen, TRUE);
     rfbScreenCleanup(screen);

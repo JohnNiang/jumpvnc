@@ -218,6 +218,7 @@ struct ClientInput {
     std::map<rfbKeySym, uint32_t> keys;
     unsigned buttons = 0;
     uint64_t created = svncMonotonicMillis();
+    bool authenticated = false;
 };
 
 class DesktopBackend {
@@ -226,12 +227,18 @@ public:
     virtual const char *desktopName() const = 0;
     virtual const char *unavailableMessage() const = 0;
     virtual bool isAvailable() const { return true; }
+    virtual bool initRejectedByUser() const { return false; }
     virtual bool init(bool viewOnly, int &width, int &height, std::string &error) = 0;
     virtual void populateInitialFrame(std::vector<char> &pixels) = 0;
     virtual void shutdown() = 0;
     virtual bool processEvents(rfbScreenInfoPtr screen, std::vector<char> &pixels) = 0;
     virtual bool capture(rfbScreenInfoPtr screen, std::vector<char> &pixels) = 0;
     virtual void pollCursor(rfbScreenInfoPtr screen) = 0;
+    virtual void onAuthenticatedClientsChanged(unsigned count, bool newClientAuthenticated) {
+        (void)count;
+        (void)newClientAuthenticated;
+    }
+    virtual bool shouldCloseWaitingClients() { return false; }
     virtual void sendKey(rfbBool down, rfbKeySym sym, rfbClientPtr cl, bool available) = 0;
     virtual void releaseKeys(rfbClientPtr cl) = 0;
     virtual void sendPointer(int mask, int x, int y, rfbClientPtr cl, bool available) = 0;

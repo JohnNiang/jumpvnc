@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <poll.h>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -17,6 +19,9 @@
 
 inline constexpr uint32_t kSvncMaxDimension = 16384;
 inline constexpr size_t kSvncMaxPixels = 64 * 1024 * 1024;
+// Mutter requires up to 384x384 cursor metadata buffers on HiDPI displays.
+inline constexpr uint32_t kSvncMaxCursorDimension = 384;
+inline constexpr uint32_t kSvncSpaChunkFlagCorrupted = 1u;
 
 // Matches wl_output_transform enum values 0..7.
 inline constexpr uint32_t kSvncTransformNormal = 0;
@@ -161,7 +166,7 @@ inline bool svncValidateCursorMetaBounds(size_t metaSize, size_t cursorStructSiz
     if (metaSize < cursorStructSize) return false;
     if (bitmapOffset < cursorStructSize || bitmapOffset > metaSize) return false;
     if (metaSize - bitmapOffset < bitmapStructSize) return false;
-    if (width == 0 || height == 0 || width > 256 || height > 256) return false;
+    if (width == 0 || height == 0 || width > kSvncMaxCursorDimension || height > kSvncMaxCursorDimension) return false;
     if (stride < static_cast<int32_t>(width * 4)) return false;
     const size_t availFromBitmap = metaSize - bitmapOffset;
     if (pixelOffset > availFromBitmap) return false;
@@ -169,6 +174,340 @@ inline bool svncValidateCursorMetaBounds(size_t metaSize, size_t cursorStructSiz
     if (neededPixels > availFromBitmap - pixelOffset) return false;
     return true;
 }
+
+struct SvncPipeWireFrameBounds {
+    uint32_t bufW = 0;
+    uint32_t bufH = 0;
+    int cropX = 0;
+    int cropY = 0;
+    int cropW = 0;
+    int cropH = 0;
+    int32_t stride = 0;
+    uint32_t chunkOffset = 0;
+    uint32_t chunkSize = 0;
+    uint32_t chunkFlags = 0;
+    uint32_t maxSize = 0;
+};
+
+// Validates that every pixel read from a cropped PipeWire frame falls within both
+// the valid chunk range [0, chunkSize) and the underlying buffer [0, maxSize).
+// Row-end padding between rows is allowed; trailing padding after the last cropped row is optional.
+inline bool svncValidatePipeWireFrameBounds(const SvncPipeWireFrameBounds &b, size_t *requiredBytesOut = nullptr) {
+    if (b.chunkFlags & kSvncSpaChunkFlagCorrupted) return false;
+    if (!b.bufW || !b.bufH || b.bufW > kSvncMaxDimension || b.bufH > kSvncMaxDimension) return false;
+    if (b.cropX < 0 || b.cropY < 0 || b.cropW <= 0 || b.cropH <= 0) return false;
+    if (static_cast<uint64_t>(b.cropX) + static_cast<uint64_t>(b.cropW) > b.bufW) return false;
+    if (static_cast<uint64_t>(b.cropY) + static_cast<uint64_t>(b.cropH) > b.bufH) return false;
+    const uint64_t minStride = static_cast<uint64_t>(b.bufW) * 4u;
+    if (b.stride <= 0 || static_cast<uint64_t>(b.stride) < minStride) return false;
+    if (b.chunkSize == 0) return false;
+    if (b.chunkOffset > b.maxSize) return false;
+    const uint64_t availInBuffer = static_cast<uint64_t>(b.maxSize) - static_cast<uint64_t>(b.chunkOffset);
+    const uint64_t lastRowIndex = static_cast<uint64_t>(b.cropY) + static_cast<uint64_t>(b.cropH - 1);
+    const uint64_t stride64 = static_cast<uint64_t>(b.stride);
+    if (lastRowIndex > std::numeric_limits<uint64_t>::max() / stride64) return false;
+    const uint64_t lastRowOffset = lastRowIndex * stride64;
+    const uint64_t rowEndBytes = (static_cast<uint64_t>(b.cropX) + static_cast<uint64_t>(b.cropW)) * 4u;
+    if (rowEndBytes > stride64) return false;
+    if (rowEndBytes > std::numeric_limits<uint64_t>::max() - lastRowOffset) return false;
+    const uint64_t requiredBytes = lastRowOffset + rowEndBytes;
+    if (requiredBytes > static_cast<uint64_t>(b.chunkSize)) return false;
+    if (requiredBytes > availInBuffer) return false;
+    if (requiredBytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
+    if (requiredBytesOut) *requiredBytesOut = static_cast<size_t>(requiredBytes);
+    return true;
+}
+
+// Computes a page-aligned mmap window covering [mapOffset, mapOffset + maxSize).
+inline bool svncComputeMemFdMapWindow(uint32_t mapOffset, uint32_t maxSize, size_t pageSize,
+                                      off_t &alignedOffsetOut, size_t &deltaOut, size_t &mapLengthOut) {
+    if (maxSize == 0 || pageSize == 0) return false;
+    const uint64_t offset64 = static_cast<uint64_t>(mapOffset);
+    const uint64_t page64 = static_cast<uint64_t>(pageSize);
+    const uint64_t aligned = (offset64 / page64) * page64;
+    const uint64_t delta = offset64 - aligned;
+    const uint64_t mapLen = delta + static_cast<uint64_t>(maxSize);
+    if (mapLen < delta || mapLen > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
+    if (aligned > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) return false;
+    alignedOffsetOut = static_cast<off_t>(aligned);
+    deltaOut = static_cast<size_t>(delta);
+    mapLengthOut = static_cast<size_t>(mapLen);
+    return true;
+}
+
+// Tracks pending local-to-RFB clipboard text with generation guards so cleared/replaced
+// selections and late async reads can never send stale clipboard text to clients.
+struct SvncPendingClipboard {
+    std::string text;
+    bool dirty = false;
+    uint64_t generation = 0;
+
+    uint64_t invalidate() {
+        text.clear();
+        dirty = false;
+        return ++generation;
+    }
+
+    uint64_t beginRead() {
+        return invalidate();
+    }
+
+    bool completeRead(uint64_t readGeneration, std::string received) {
+        if (readGeneration != generation) return false;
+        text = std::move(received);
+        dirty = true;
+        return true;
+    }
+};
+
+struct SvncWaylandOutputIdentity {
+    std::string name;        // wl_output.name (v4), e.g. "DP-1"
+    std::string description; // wl_output.description (v4)
+    std::string make;        // wl_output.geometry make
+    std::string model;       // wl_output.geometry model
+
+    bool hasReliableIdentity() const {
+        return !name.empty() || !description.empty() || (!make.empty() && !model.empty());
+    }
+};
+
+inline bool svncWaylandOutputMatches(const SvncWaylandOutputIdentity &saved,
+                                     const SvncWaylandOutputIdentity &candidate) {
+    if (!saved.hasReliableIdentity() || !candidate.hasReliableIdentity()) return false;
+    if (!saved.name.empty() || !candidate.name.empty()) {
+        if (saved.name != candidate.name) return false;
+        if (!saved.make.empty() && !candidate.make.empty() && saved.make != candidate.make) return false;
+        if (!saved.model.empty() && !candidate.model.empty() && saved.model != candidate.model) return false;
+        return true;
+    }
+    if (!saved.description.empty() && !candidate.description.empty()) {
+        return saved.description == candidate.description;
+    }
+    if (!saved.make.empty() && !saved.model.empty() &&
+        !candidate.make.empty() && !candidate.model.empty()) {
+        return saved.make == candidate.make && saved.model == candidate.model;
+    }
+    return false;
+}
+
+enum class SvncWaylandBackendMode {
+    Auto,
+    Direct,
+    Portal,
+};
+
+inline SvncWaylandBackendMode svncParseWaylandBackendMode(const char *overrideMode, bool *unknownOut = nullptr) {
+    if (unknownOut) *unknownOut = false;
+    if (!overrideMode || !*overrideMode || !strcmp(overrideMode, "auto")) {
+        return SvncWaylandBackendMode::Auto;
+    }
+    if (!strcmp(overrideMode, "portal")) {
+        return SvncWaylandBackendMode::Portal;
+    }
+    if (!strcmp(overrideMode, "wlr") || !strcmp(overrideMode, "direct")) {
+        return SvncWaylandBackendMode::Direct;
+    }
+    if (unknownOut) *unknownOut = true;
+    return SvncWaylandBackendMode::Auto;
+}
+
+enum class SvncInitFailureKind {
+    None,
+    Technical,
+    UserRejected,
+};
+
+enum class SvncSelectedWaylandBackend {
+    None,
+    Direct,
+    Portal,
+};
+
+struct SvncWaylandInitAttempt {
+    bool ok = false;
+    SvncInitFailureKind failure = SvncInitFailureKind::None;
+    std::string error;
+};
+
+template <typename SupportsDirectFn, typename TryDirectFn, typename TryPortalFn>
+inline SvncSelectedWaylandBackend svncSelectAndInitWaylandBackend(
+    SvncWaylandBackendMode mode,
+    bool haveDirect,
+    bool havePortal,
+    SupportsDirectFn &&supportsDirect,
+    TryDirectFn &&tryDirect,
+    TryPortalFn &&tryPortal,
+    std::string &errorOut) {
+    errorOut.clear();
+    if (mode == SvncWaylandBackendMode::Direct) {
+        if (!haveDirect) {
+            errorOut = "SVNC_WAYLAND_BACKEND=direct requested, but this build was compiled without native Wayland support.";
+            return SvncSelectedWaylandBackend::None;
+        }
+        SvncWaylandInitAttempt res = tryDirect();
+        if (res.ok) return SvncSelectedWaylandBackend::Direct;
+        errorOut = res.error;
+        return SvncSelectedWaylandBackend::None;
+    }
+    if (mode == SvncWaylandBackendMode::Portal) {
+        if (!havePortal) {
+            errorOut = "SVNC_WAYLAND_BACKEND=portal requested, but this build was compiled without Portal/PipeWire support.";
+            return SvncSelectedWaylandBackend::None;
+        }
+        SvncWaylandInitAttempt res = tryPortal();
+        if (res.ok) return SvncSelectedWaylandBackend::Portal;
+        errorOut = res.error;
+        return SvncSelectedWaylandBackend::None;
+    }
+    if (haveDirect && supportsDirect()) {
+        SvncWaylandInitAttempt directRes = tryDirect();
+        if (directRes.ok) return SvncSelectedWaylandBackend::Direct;
+        if (directRes.failure == SvncInitFailureKind::UserRejected || !havePortal) {
+            errorOut = directRes.error;
+            return SvncSelectedWaylandBackend::None;
+        }
+        SvncWaylandInitAttempt portalRes = tryPortal();
+        if (portalRes.ok) return SvncSelectedWaylandBackend::Portal;
+        errorOut = portalRes.error.empty() ? directRes.error : portalRes.error;
+        return SvncSelectedWaylandBackend::None;
+    }
+    if (havePortal) {
+        SvncWaylandInitAttempt portalRes = tryPortal();
+        if (portalRes.ok) return SvncSelectedWaylandBackend::Portal;
+        errorOut = portalRes.error;
+        return SvncSelectedWaylandBackend::None;
+    }
+    if (haveDirect) {
+        SvncWaylandInitAttempt directRes = tryDirect();
+        if (directRes.ok) return SvncSelectedWaylandBackend::Direct;
+        errorOut = directRes.error;
+        return SvncSelectedWaylandBackend::None;
+    }
+    errorOut = "This build does not include Wayland support.";
+    return SvncSelectedWaylandBackend::None;
+}
+
+enum class SvncPortalState {
+    Idle,
+    CreatingSession,
+    SelectingDevices,
+    SelectingSources,
+    RequestingClipboard,
+    Starting,
+    OpeningPipeWire,
+    Streaming,
+    SuspendedForLock,
+    StoppedByUser,
+    Denied,
+    Failed,
+};
+
+inline bool svncPortalIsPending(SvncPortalState s) {
+    return s == SvncPortalState::CreatingSession ||
+           s == SvncPortalState::SelectingDevices ||
+           s == SvncPortalState::SelectingSources ||
+           s == SvncPortalState::RequestingClipboard ||
+           s == SvncPortalState::Starting ||
+           s == SvncPortalState::OpeningPipeWire;
+}
+
+struct SvncPortalLifecycle {
+    static constexpr uint64_t kLockCorrelationWindowMs = 2000;
+
+    SvncPortalState state = SvncPortalState::Idle;
+    bool screenLocked = false;
+    bool closeWaitingClients = false;
+    uint64_t pendingLockCloseMs = 0;
+
+    void onSessionClosed(bool lockedNow, uint64_t nowMs, bool &stashTokenForLock) {
+        if (lockedNow) screenLocked = true;
+        if (screenLocked) {
+            state = SvncPortalState::SuspendedForLock;
+            pendingLockCloseMs = 0;
+            stashTokenForLock = false;
+        } else {
+            // GNOME Shell emits Session.Closed ~300 ms before ScreenSaver.ActiveChanged(true).
+            // Enter StoppedByUser immediately (halting capture/input and disallowing auto-resume),
+            // and stash the restore token briefly so a lock signal arriving within the window
+            // promotes this to SuspendedForLock instead of discarding the token.
+            state = SvncPortalState::StoppedByUser;
+            pendingLockCloseMs = nowMs ? nowMs : 1;
+            stashTokenForLock = true;
+        }
+    }
+
+    bool expirePendingStopToken(uint64_t nowMs) {
+        if (pendingLockCloseMs != 0 && nowMs >= pendingLockCloseMs + kLockCorrelationWindowMs) {
+            pendingLockCloseMs = 0;
+            return true;
+        }
+        return false;
+    }
+
+    void onAuthorizationDenied(bool hasClients, bool &clearRestoreToken) {
+        state = SvncPortalState::Denied;
+        pendingLockCloseMs = 0;
+        clearRestoreToken = true;
+        if (hasClients) closeWaitingClients = true;
+    }
+
+    void onTechnicalFailure(bool lockedNow, bool hasClients) {
+        pendingLockCloseMs = 0;
+        if (lockedNow) {
+            screenLocked = true;
+            state = SvncPortalState::SuspendedForLock;
+            return;
+        }
+        state = SvncPortalState::Failed;
+        if (hasClients) closeWaitingClients = true;
+    }
+
+    bool onScreenLockChanged(bool locked, uint64_t nowMs, bool hasRestoreToken,
+                             bool hasStashedToken, bool &promoteStashedToken) {
+        promoteStashedToken = false;
+        screenLocked = locked;
+        if (locked) {
+            if (state == SvncPortalState::StoppedByUser && pendingLockCloseMs != 0 &&
+                hasStashedToken && nowMs <= pendingLockCloseMs + kLockCorrelationWindowMs) {
+                state = SvncPortalState::SuspendedForLock;
+                pendingLockCloseMs = 0;
+                promoteStashedToken = true;
+            }
+            return false;
+        }
+        if (state == SvncPortalState::SuspendedForLock && hasRestoreToken) {
+            state = SvncPortalState::Idle;
+            return true;
+        }
+        return false;
+    }
+
+    bool onNewAuthenticatedClient(bool lockedNow) {
+        if (lockedNow) {
+            screenLocked = true;
+            return false;
+        }
+        if (state == SvncPortalState::SuspendedForLock) {
+            // Screen is now unlocked even if an unlock signal was missed.
+            screenLocked = false;
+            state = SvncPortalState::Idle;
+            return true;
+        }
+        if (state == SvncPortalState::StoppedByUser) {
+            pendingLockCloseMs = 0;
+            return true;
+        }
+        return state == SvncPortalState::Denied ||
+               state == SvncPortalState::Failed ||
+               state == SvncPortalState::Idle;
+    }
+
+    bool takeCloseWaitingClients() {
+        bool v = closeWaitingClients;
+        closeWaitingClients = false;
+        return v;
+    }
+};
 
 inline std::string svncReadRestoreToken(const std::string &path) {
     if (path.empty()) return {};
