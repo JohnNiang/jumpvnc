@@ -217,6 +217,9 @@ func runWindowsTray(ctx context.Context, name string, registration *serviceRegis
 
 	notify := func() { postMessage.Call(tray.window, wmServiceUpdate, 0, 0) }
 	if registration != nil {
+		promptCtx, stopPrompts := context.WithCancel(ctx)
+		defer stopPrompts()
+		go watchConfirmation(promptCtx, tray.instance)
 		tray.service = newManagedService(ctx, windowsServiceBackend{}, notify)
 		setTimer.Call(tray.window, servicePollTimer, 1000, 0)
 		defer killTimer.Call(tray.window, servicePollTimer)

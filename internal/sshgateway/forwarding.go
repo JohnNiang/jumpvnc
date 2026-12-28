@@ -35,6 +35,12 @@ func (s *Server) forward(ctx context.Context, incoming ssh.NewChannel, log *slog
 		return
 	}
 
+	finish, ok := claimDesktop(ctx)
+	if !ok {
+		incoming.Reject(ssh.Prohibited, "confirmation required")
+		return
+	}
+	defer finish()
 	backend, err := s.dialVNC(ctx)
 	if err != nil {
 		incoming.Reject(ssh.ConnectionFailed, "VNC backend unavailable")
@@ -72,17 +78,18 @@ func (s *Server) relayVNC(ctx context.Context, channel desktopStream, backend vn
 	defer s.desktops.leave()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	viewOnly := s.cfg.VNC.ViewOnly || restricted(ctx)
 	var unlock desktopUnlock
 	download := io.TeeReader(backend.TCPConn, &unlock.proof)
 	if s.Connections != nil {
 		peer, _ := ctx.Value(peerKey{}).(desktopPeer)
-		untrack := s.Connections.track(peer, s.cfg.VNC.ViewOnly, &unlock.proof, cancel)
+		untrack := s.Connections.track(peer, viewOnly, &unlock.proof, cancel)
 		defer untrack()
 	}
 	if requests != nil {
 		ch, ok := channel.(ssh.Channel)
 		if ok && backend.Control != nil && backend.ConsoleAccount != nil &&
-			!s.cfg.VNC.ViewOnly && !s.cfg.VNC.Compatibility.Enabled && s.cfg.VNC.Engine == "libvncserver" {
+			!viewOnly && !s.cfg.VNC.Compatibility.Enabled && s.cfg.VNC.Engine == "libvncserver" {
 			unlock.control = backend.Control
 			unlock.account = backend.ConsoleAccount
 			unlock.send = ch.SendRequest

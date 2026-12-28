@@ -194,7 +194,7 @@ body:has(#floating-toolbar.pinned) #end-pan { top: 58px; }
 #unlock-quick:disabled { opacity: 1; cursor: progress; }
 #unlock-gear { order: 2; }
 #unlock-message { padding: 8px 12px; border-radius: 9px; line-height: 1.5; overflow-wrap: anywhere; }
-#connection-overlay {
+#view-only-indicator, #connection-overlay {
   position: absolute;
   right: 12px;
   bottom: 12px;
@@ -209,6 +209,7 @@ body:has(#floating-toolbar.pinned) #end-pan { top: 58px; }
   pointer-events: none;
   user-select: none;
 }
+#view-only-indicator { top: 12px; bottom: auto; font-family: inherit; font-size: 12px; font-weight: 500; }
 #connection-overlay small { font: inherit; font-weight: 500; color: rgb(255 255 255 / 82%); }
 #connection-view { position: absolute; inset: 0; display: grid; justify-items: center; align-items: safe center; overflow: auto; padding: 30px; background: #f3f4f6; }
 #connection-dialog { width: min(480px, calc(100vw - 48px)); }
@@ -223,6 +224,9 @@ body:has(#floating-toolbar.pinned) #end-pan { top: 58px; }
 .svnc-diagnostics dd { margin: 0; color: #263531; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .svnc-diagnostics button { display: block; margin-inline: auto; white-space: normal; }
 #cancel-reconnect { margin-top: 22px; }
+#confirmation-countdown { margin: 8px 0 16px; font-size: 13px; color: #59676a; font-variant-numeric: tabular-nums; }
+#cancel-confirmation { min-height: 30px; padding: 0 12px; border-radius: 6px; font-size: 13px; color: #233132; }
+.connection-state:has(#cancel-confirmation:not([hidden])) h2 { color: #233132; font-size: 15px; font-weight: 600; }
 #state-actions { display: flex; justify-content: center; gap: 9px; margin-top: 22px; }
 .failure-icon, #reconnect svg { display: none; }
 #connection-view.svnc-error { background: var(--surface); padding: 16px; grid-template-columns: minmax(0, 1fr); }

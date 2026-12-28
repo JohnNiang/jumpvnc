@@ -128,6 +128,9 @@ func runWithBackend(ctx context.Context, name string, log *slog.Logger, ready fu
 		gateway.Connections = connections
 	}
 
+	if cfg.VNC.ConfirmationEnabled() && gateway.Connections.Confirm == nil {
+		return fmt.Errorf("连接确认仅支持 Windows 安装版服务")
+	}
 	listener, err := listenTCP(cfg.SSH.Listen)
 	if err != nil {
 		return fmt.Errorf("listen for SSH: %w", err)

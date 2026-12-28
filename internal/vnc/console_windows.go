@@ -52,6 +52,9 @@ func StartConsole(ctx context.Context, cfg config.VNC, log *slog.Logger, logPath
 		return Backend{}, fmt.Errorf("create console SAS event: %w", err)
 	}
 	args := append(cmd.Args, "--console-session", fmt.Sprint(session), "--log-file", logPath, "--sas-event", eventName)
+	if cfg.ConfirmationEnabled() {
+		args = append(args, "--confirm")
+	}
 	child, err := launchConsoleProcess(session, cmd.Path, args)
 	if err != nil {
 		windows.CloseHandle(event)

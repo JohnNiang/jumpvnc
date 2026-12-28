@@ -372,6 +372,37 @@ diagnosisCopy.addEventListener('click', async () => {
   }
 });
 
+let confirmationTimer;
+let screenOnly = false;
+
+function stopConfirmation() {
+  clearInterval(confirmationTimer);
+  confirmationTimer = undefined;
+  $('confirmation-countdown').hidden = $('cancel-confirmation').hidden = true;
+}
+
+window.mygo.on('svnc-confirmation', value => {
+  if (!connecting || disconnecting || connectionTransport !== 'subsystem') return;
+  stopConfirmation();
+  if (value === 'control' || value === 'view') {
+    screenOnly = value === 'view';
+    status(t('viewer.status.connectingDesktop'));
+    return;
+  }
+  if (!['15', '30', '60'].includes(value)) return;
+  const until = Date.now() + Number(value) * 1000;
+  const update = () => {
+    const seconds = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+    $('confirmation-countdown').textContent = t('svnc.Countdown', { seconds });
+  };
+  status(t('svnc.Waiting'));
+  update();
+  confirmationTimer = setInterval(update, 500);
+  $('confirmation-countdown').hidden = $('cancel-confirmation').hidden = false;
+  $('cancel-reconnect').hidden = true;
+});
+$('cancel-confirmation').addEventListener('click', () => disconnect());
+
 function showConnectionError(message, detail = '') {
   connectionDiagnosis = diagnose(connectionTransport, message);
   $('connection-view').classList.toggle('svnc-error', !!connectionDiagnosis);
@@ -400,15 +431,15 @@ function syncControls() {
   $('connect').disabled = !profileReady || savingConnection || connecting || connected || disconnecting;
   $('connect').textContent = connecting ? t('common.connecting') : t('common.connect');
   $('state-actions').hidden = !profileReady || savingConnection || connecting || connected || disconnecting;
-  $('cancel-reconnect').hidden = !reconnect.active;
+  $('cancel-reconnect').hidden = !reconnect.active || !!confirmationTimer;
   $('cancel-reconnect').disabled = disconnecting;
   $('disconnect').hidden = !connected && !connecting;
   $('disconnect').disabled = disconnecting;
   $('refresh').disabled = !connected || !fileService.ready;
   syncFileActions();
   syncTabFiles();
-  $('clipboard-toggle').disabled = !connected;
-  $('send-secure-attention').disabled = !connected;
+  $('clipboard-toggle').disabled = !connected || screenOnly;
+  $('send-secure-attention').disabled = !connected || screenOnly;
   toolbar.setConnected(connected);
 }
 
@@ -614,7 +645,7 @@ function attachDesktop(profile, connection) {
   applyQuality(rfb, $('quality-profile').value, $('frame-rate').value);
   rfb.scaleViewport = true;
   rfb.addEventListener('clipboard', ({ detail }) => {
-    if (!current() || !connected) return;
+    if (!current() || !connected || screenOnly) return;
     if (clipboard) clipboard.receive(detail.text).catch(clipboardError);
     else $('clipboard-text').value = detail.text;
   });
@@ -625,16 +656,19 @@ function attachDesktop(profile, connection) {
     if (!current()) return;
     const reconnecting = reconnect.active;
     reconnect.stop();
-    rfb.viewOnly = false;
+    stopConfirmation();
+    screenOnly = screenOnly || !!connection.viewOnly;
+    rfb.viewOnly = screenOnly;
+    $('view-only-indicator').hidden = !screenOnly;
     screen.hidden = false;
     connecting = false;
     connected = true;
     updateEndpoint();
     $('connection-view').hidden = true;
     display.attach(rfb);
-    status(t('viewer.status.connected'));
+    status(t(screenOnly ? 'svnc.ViewOnly' : 'viewer.status.connected'));
     display.focus();
-    if (connection.files) fileService.connect(connection.id);
+    if (connection.files && !screenOnly) fileService.connect(connection.id);
     else syncControls();
     const previous = savedProfile;
     if (profile.identity && profile.identity !== previous.identity) {
@@ -647,6 +681,10 @@ function attachDesktop(profile, connection) {
         .catch(err => window.alert(t('viewer.status.identitySaveFailed', { message: errorMessage(err) })));
     }
     startPerformance(rfb, connection.id, profile.transport);
+    if (screenOnly) {
+      $('connection-endpoint').textContent += ' · ' + t('svnc.ViewOnly');
+      return;
+    }
     startClipboard(rfb, connection.id);
     setSoundDesktop(rfb);
     unlock.connect(connection.id, { transport: profile.transport, fromJumpServer, fromJumpServerFile, reconnecting });
@@ -686,6 +724,9 @@ function attachDesktop(profile, connection) {
 }
 
 function resetDesktop(message = '', detail = '') {
+  stopConfirmation();
+  screenOnly = false;
+  $('view-only-indicator').hidden = true;
   toolbar.setConnected(false);
   if (confirmDisconnect.open) confirmDisconnect.close('cancel');
   unlock.reset();
@@ -736,8 +777,9 @@ async function disconnect(message = '', detail = '', { profile, timedOut, manual
   try {
     // A cancelled dial can still finish in Go. Close its bridge before
     // enabling manual connections, even if it has not attached to noVNC.
-    if (pending) await pending.catch(() => {});
-    const networkLost = await call('Disconnect');
+    const close = call('Disconnect');
+    if (pending) await Promise.allSettled([pending, close]);
+    const networkLost = await close;
     retry = profile && (networkLost || timedOut);
   } catch (err) {
     showConnectionError(errorMessage(err));

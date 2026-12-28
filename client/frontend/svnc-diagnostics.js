@@ -1,6 +1,10 @@
 import { t } from './i18n.js';
 
 const stages = {
+  'SVNC-5001': 'Confirmation',
+  'SVNC-5002': 'Confirmation',
+  'SVNC-5003': 'Confirmation',
+  'SVNC-5004': 'Confirmation',
   'SVNC-0000': 'Connection',
   'SVNC-1001': 'Network',
   'SVNC-1002': 'Connection',

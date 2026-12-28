@@ -38,6 +38,8 @@ svnc_replace("    uint32_t lastPreferredEncoding = -1;" "    rfbBool audioOffere
 svnc_replace("            case SVNC_CAPTURE_STATUS:" "            case (uint32_t)-259: audioOffered = TRUE; break;\n            case SVNC_CAPTURE_STATUS:")
 svnc_replace("        if (cl->preferredEncoding == -1) {" "        svncAudioOffer(cl, audioOffered);\n        if (cl->preferredEncoding == -1) {")
 svnc_replace("    case rfbSetPixelFormat:" "    case 255: svncAudioControl(cl); return;\n    case rfbSetPixelFormat:")
+# Skip both legacy and extended clipboard notifications for screen-only peers.
+svnc_replace("        sct.type = rfbServerCutText;" "        if (svncScreenOnly(cl)) continue;\n        sct.type = rfbServerCutText;")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rfbserver-h264.c" "${rfbserver}")
 get_target_property(vncserver_sources vncserver SOURCES)
 list(FILTER vncserver_sources EXCLUDE REGEX "/rfbserver\\.c$")

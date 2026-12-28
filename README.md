@@ -92,7 +92,13 @@ The server only needs TCP `5922` reachable from the Viewer by default. The inter
 
 The default file directory is `JumpVNC Files` under Public Documents.
 
-The `JumpVNC` service starts with Windows. Closing the management window, quitting the tray app, signing out, or switching users does not stop SSH or SFTP access. When the physical console session changes, the previous desktop connection ends and the server starts a capture process for the current console. Reconnect in the Viewer to see the current sign-in screen or authorized desktop. Uninstalling removes the service and firewall rule but keeps user configuration and files.
+The `JumpVNC` service starts with Windows. With the default access policy, closing the management window, quitting the tray app, signing out, or switching users does not stop SSH or SFTP access. When the physical console session changes, the previous desktop connection ends and the server starts a capture process for the current console. Reconnect in the Viewer to see the current sign-in screen or authorized desktop. Uninstalling removes the service and firewall rule but keeps user configuration and files.
+
+#### Windows connection confirmation
+
+In the installed Server, open **设置 → 连接确认**. New installs and upgrades keep **无需确认** (no prompt) unless configured otherwise. **始终确认** requires approval at the unlocked console. **仅有人使用时确认** prompts on an unlocked console and admits authenticated connections directly at the lock or sign-in screen. An unknown console state denies access in either confirmation mode.
+
+Keep the JumpVNC tray running for prompts. The local user can reject, allow viewing only, or allow control within existing permissions. Unanswered requests expire after 15, 30 (default), or 60 seconds. Reconnecting requires a new decision. Update the Viewer and the relevant JumpServer proxies before enabling this feature. Older clients cannot open a protected desktop or start an independent SFTP session.
 
 #### Windows sign-in
 

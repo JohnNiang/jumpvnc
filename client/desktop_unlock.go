@@ -49,10 +49,14 @@ type consoleAccount struct{ Account string }
 func (s *session) desktopRequests(requests <-chan *ssh.Request) {
 	for req := range requests {
 		if !req.WantReply {
+			if req.Type == "svnc-confirm@jumpvnc" && len(req.Payload) <= 7 {
+				s.confirmationStatus(string(req.Payload))
+				continue
+			}
 			if req.Type == "svnc-error@jumpvnc" && len(req.Payload) == 9 && s.failure == "" {
 				switch code := string(req.Payload); code {
 				case "SVNC-0000", "SVNC-1001", "SVNC-1002", "SVNC-1003", "SVNC-1004",
-					"SVNC-2001", "SVNC-2002", "SVNC-2003", "SVNC-3001", "SVNC-3002", "SVNC-3003":
+					"SVNC-2001", "SVNC-2002", "SVNC-2003", "SVNC-3001", "SVNC-3002", "SVNC-3003", "SVNC-5001", "SVNC-5002", "SVNC-5003", "SVNC-5004":
 					s.failure = code
 				}
 			}

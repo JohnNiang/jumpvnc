@@ -25,8 +25,9 @@ type trackedDesktop struct {
 }
 
 type Connections struct {
-	mu     sync.Mutex
-	active map[string]trackedDesktop
+	Confirm func(context.Context, string, string, string, int) Decision
+	mu      sync.Mutex
+	active  map[string]trackedDesktop
 }
 
 func (c *Connections) track(peer desktopPeer, viewOnly bool, proof *rfbAuthProof, cancel context.CancelFunc) func() {

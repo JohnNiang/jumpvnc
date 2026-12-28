@@ -15,30 +15,36 @@ const (
 	idSectionFiles
 	idSectionAccess
 	idSectionAdvanced
+	idSectionConfirm
+	idConfirmMode
+	idConfirmSeconds
+	idConfirmSave
 )
 
 type panelLayout struct {
-	pages                 map[uintptr][]uintptr
-	side                  map[uintptr]bool
-	headings              map[uintptr]bool
-	section, current      uintptr
-	bodyFont, headingFont uintptr
-	keyboardFocus         bool
+	pages                         map[uintptr][]uintptr
+	side                          map[uintptr]bool
+	headings                      map[uintptr]bool
+	section, current              uintptr
+	bodyFont, headingFont         uintptr
+	confirmTitleFont, captionFont uintptr
+	keyboardFocus                 bool
 }
 
 // Page zero is the common header. Settings share the same sidebar.
 const settingsSidebar = 1
 
+func panelFont(height int32, weight uintptr) uintptr {
+	family := windows.StringToUTF16Ptr("Microsoft YaHei UI")
+	h, _, _ := gdi32.NewProc("CreateFontW").Call(uintptr(-height), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(family)))
+	return h
+}
+
 func (t *windowsTray) createPanelControls() error {
 	p := &t.panel
 	l := &p.layout
 	*l = panelLayout{pages: make(map[uintptr][]uintptr), side: make(map[uintptr]bool), headings: make(map[uintptr]bool), section: idSectionAccess}
-	family := windows.StringToUTF16Ptr("Microsoft YaHei UI")
-	font := func(height int32, weight uintptr) uintptr {
-		h, _, _ := gdi32.NewProc("CreateFontW").Call(uintptr(-height), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(family)))
-		return h
-	}
-	l.bodyFont, l.headingFont = font(14, 400), font(22, 600)
+	l.bodyFont, l.headingFont = panelFont(14, 400), panelFont(22, 600)
 	page := uintptr(0)
 	var firstErr error
 	add := func(class, text string, id, style, ex, x, y, w, h uintptr) uintptr {
@@ -123,7 +129,12 @@ func (t *windowsTray) createPanelControls() error {
 	button("JumpServer 接入", idSectionAccess, 12, 116, panelSidebarWidth-24)
 	button("服务", idSectionService, 12, 158, panelSidebarWidth-24)
 	button("文件传输", idSectionFiles, 12, 200, panelSidebarWidth-24)
-	button("高级设置", idSectionAdvanced, 12, 242, panelSidebarWidth-24)
+	if t.registration != nil {
+		button("连接确认", idSectionConfirm, 12, 242, panelSidebarWidth-24)
+		button("高级设置", idSectionAdvanced, 12, 284, panelSidebarWidth-24)
+	} else {
+		button("高级设置", idSectionAdvanced, 12, 242, panelSidebarWidth-24)
+	}
 
 	page = idSectionAccess
 	heading("JumpServer 接入", 0, 268, 77, 460)
@@ -173,6 +184,26 @@ func (t *windowsTray) createPanelControls() error {
 	p.passwordHint = label("", idPasswordHint, 268, 294, 452, 63)
 	p.passwordSave = button("保存并应用", idPasswordSave, 604, 372, 116)
 
+	if t.registration != nil {
+		page = idSectionConfirm
+		l.confirmTitleFont, l.captionFont = panelFont(20, 600), panelFont(12, 400)
+		title := heading("连接确认", 0, 268, 78, 452)
+		sendMessage.Call(title, wmSetFont, l.confirmTitleFont, 0)
+		row := func(name string, id, y uintptr, options ...string) (uintptr, uintptr) {
+			l.headings[label(name, 0, 268, y+6, 180, 24)] = true
+			h := add("COMBOBOX", "", id, wsTabStop|cbsDropDownList|wsVScroll, 0, 512, y, 208, 150)
+			sendMessage.Call(h, 0x0153, ^uintptr(0), 26) // CB_SETITEMHEIGHT, selection field
+			for _, text := range options {
+				sendMessage.Call(h, cbAddString, 0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(text))))
+			}
+			hint := label("", 0, 268, y+44, 452, 38)
+			sendMessage.Call(hint, wmSetFont, l.captionFont, 0)
+			return h, hint
+		}
+		p.confirmMode, p.confirmHint = row("确认方式", idConfirmMode, 132, "无需确认", "始终确认", "仅有人使用时确认")
+		p.confirmSeconds, p.confirmWaitHint = row("等待时间", idConfirmSeconds, 244, "15 秒", "30 秒", "60 秒")
+		p.confirmSave = button("保存并应用", idConfirmSave, 604, 372, 116)
+	}
 	page = idSectionFiles
 	heading("文件传输", 0, 268, 77, 460)
 	label("访问模式", 0, 268, 137, 180, 22)
@@ -226,18 +257,23 @@ func (t *windowsTray) setPanelPage(next uintptr) {
 
 // Keep the clickable area and focus ring close to the actual version text.
 func (l *panelLayout) sizeVersionLink(h uintptr, version string) {
+	width := panelTextWidth(h, l.bodyFont, version)
+	user32.NewProc("SetWindowPos").Call(h, 0, 0, 0, width+8, 32, 0x16) // NOMOVE | NOZORDER | NOACTIVATE
+}
+
+func panelTextWidth(h, font uintptr, text string) uintptr {
 	dc, _, _ := user32.NewProc("GetDC").Call(h)
-	prev, _, _ := panelSelect.Call(dc, l.bodyFont)
+	prev, _, _ := panelSelect.Call(dc, font)
 	var rect panelRect
-	panelDrawText.Call(dc, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(version))), ^uintptr(0),
-		uintptr(unsafe.Pointer(&rect)), 0x420) // DT_CALCRECT | DT_SINGLELINE
+	panelDrawText.Call(dc, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(text))), ^uintptr(0),
+		uintptr(unsafe.Pointer(&rect)), 0xc20) // DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX
 	panelSelect.Call(dc, prev)
 	user32.NewProc("ReleaseDC").Call(h, dc)
-	user32.NewProc("SetWindowPos").Call(h, 0, 0, 0, uintptr(rect.Right)+8, 32, 0x16) // NOMOVE | NOZORDER | NOACTIVATE
+	return uintptr(rect.Right)
 }
 
 func (l *panelLayout) dispose() {
-	for _, h := range []uintptr{l.bodyFont, l.headingFont} {
+	for _, h := range []uintptr{l.bodyFont, l.headingFont, l.confirmTitleFont, l.captionFont} {
 		if h != 0 {
 			gdi32.NewProc("DeleteObject").Call(h)
 		}

@@ -22,6 +22,8 @@ import (
 )
 
 type Server struct {
+	prompting       atomic.Bool
+	tickets         sync.Map // one-use SFTP password -> parent SSH connection context
 	cfg             config.Config
 	log             *slog.Logger
 	signer          ssh.Signer
@@ -45,7 +47,22 @@ func (s *Server) dialVNC(ctx context.Context) (vnc.Desktop, error) {
 		// Allow a fresh capture process to start during a console handoff.
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		return s.dialVNCBackend(ctx)
+		desktop, err := s.dialVNCBackend(ctx)
+		if err == nil && s.cfg.VNC.ConfirmationEnabled() {
+			// Local, PID-verified transport only. Never copy an access flag from the remote client.
+			mode := byte('C')
+			if restricted(ctx) {
+				mode = 'V'
+			}
+			if _, err = desktop.Write([]byte{mode}); err != nil {
+				desktop.Close()
+				return vnc.Desktop{}, err
+			}
+		}
+		return desktop, err
+	}
+	if s.cfg.VNC.ConfirmationEnabled() {
+		return vnc.Desktop{}, errors.New("confirmation requires the Windows console backend")
 	}
 	dialer := net.Dialer{Timeout: 3 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp4", s.cfg.VNC.Listen)
@@ -154,6 +171,20 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn, log *slog.Logger) 
 	transport.enable()
 	ctx = context.WithValue(ctx, peerKey{}, desktopPeer{conn.User(), raw.RemoteAddr().String(), conn.Permissions.Extensions["fingerprint"]})
 	log = log.With("user", conn.User())
+	if s.cfg.VNC.ConfirmationEnabled() {
+		grant := &access{cancel: cancel}
+		if ticket := conn.Permissions.Extensions["files"]; ticket != "" {
+			parent, ok := s.tickets.LoadAndDelete(ticket)
+			if !ok || parent.(context.Context).Err() != nil {
+				conn.Close()
+				return
+			}
+			defer context.AfterFunc(parent.(context.Context), cancel)()
+			grant.filesOnly = true
+			grant.allowed.Store(true)
+		}
+		ctx = context.WithValue(ctx, accessKey{}, grant)
+	}
 
 	var handlers sync.WaitGroup
 	defer func() {
@@ -163,9 +194,12 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn, log *slog.Logger) 
 	}()
 	handlers.Go(func() {
 		for req := range requests {
+			if s.handleAccess(ctx, req, log) {
+				continue
+			}
 			allowed := req.Type == "keepalive@openssh.com" && len(req.Payload) == 0
 			var payload []byte
-			if (req.Type == "sftp-location@jumpvnc" || req.Type == "sftp-location@sshvnc") && len(req.Payload) == 0 && s.files != nil {
+			if (req.Type == "sftp-location@jumpvnc" || req.Type == "sftp-location@sshvnc") && len(req.Payload) == 0 && s.files != nil && allowFiles(ctx) {
 				allowed = true
 				payload = sftpLocation(s.cfg.SFTP)
 			}

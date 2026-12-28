@@ -8,6 +8,7 @@
 struct Options {
     int port = 0;
     bool viewOnly = false;
+    bool confirm = false;
     std::wstring passwordFile;
     DWORD parentPid = 0;
     DWORD consoleSession = 0;
@@ -35,6 +36,8 @@ static bool parseOptions(int argc, wchar_t **argv, Options &out) {
             if (out.viewOnly)
                 return false;
             out.viewOnly = true;
+        } else if (!wcscmp(argv[i], L"--confirm")) {
+            out.confirm = true;
         } else if (!wcscmp(argv[i], L"--listen")) {
             if (listen || ++i == argc || wcsncmp(argv[i], L"127.0.0.1:", 10))
                 return false;

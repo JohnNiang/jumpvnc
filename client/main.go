@@ -22,11 +22,14 @@ var transferProgress = mygo.NewEvent[Progress]("transfer-progress")
 var appIcon []byte
 
 type Desktop struct {
-	mu      sync.Mutex
-	current *session
+	pending    sync.Mutex
+	cancelDial context.CancelFunc
+	mu         sync.Mutex
+	current    *session
 }
 
 type Connection struct {
+	ViewOnly  bool              `json:"viewOnly,omitempty"`
 	Retryable bool              `json:"retryable,omitempty"`
 	Auth      *AuthChallenge    `json:"auth,omitempty"`
 	HostKey   *HostKeyChallenge `json:"hostKey,omitempty"`
@@ -39,6 +42,10 @@ type Connection struct {
 func (*Desktop) Defaults() Profile { return defaultProfile() }
 
 func (d *Desktop) Connect(p Profile) (Connection, error) {
+	return d.connect(p, nil)
+}
+
+func (d *Desktop) connect(p Profile, notify func(string)) (Connection, error) {
 	p = p.withDefaults()
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -58,7 +65,15 @@ func (d *Desktop) Connect(p Profile) (Connection, error) {
 			return Connection{}, err
 		}
 	}
-	s, url, err := openSession(p)
+	dial, cancel := context.WithCancel(context.Background())
+	d.pending.Lock()
+	d.cancelDial = cancel
+	d.pending.Unlock()
+	s, url, err := openSessionWithConfirmation(dial, p, notify)
+	d.pending.Lock()
+	d.cancelDial = nil
+	d.pending.Unlock()
+	cancel()
 	if err != nil {
 		var auth *AuthChallenge
 		if errors.As(err, &auth) {
@@ -78,7 +93,7 @@ func (d *Desktop) Connect(p Profile) (Connection, error) {
 		return Connection{}, err
 	}
 	d.current = s
-	return Connection{ID: s.id, URL: url, Password: password, Files: s.ssh != nil}, nil
+	return Connection{ID: s.id, URL: url, Password: password, Files: s.ssh != nil && !s.screenOnly.Load(), ViewOnly: s.screenOnly.Load()}, nil
 }
 
 func (d *Desktop) Disconnect() { d.disconnect() }
@@ -89,6 +104,11 @@ func (d *Desktop) disconnect() bool {
 }
 
 func (d *Desktop) finishSession() (bool, string) {
+	d.pending.Lock()
+	if d.cancelDial != nil {
+		d.cancelDial()
+	}
+	d.pending.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.current == nil {

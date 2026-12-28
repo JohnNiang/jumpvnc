@@ -5,7 +5,7 @@ import { diagnose } from './svnc-diagnostics.js';
 
 test('VNC, SSH tunnels and unknown transports never interpret SVNC error codes', () => {
   for (const transport of ['vnc', 'forward', undefined, '']) {
-    for (const code of ['SVNC-1001', 'SVNC-2001', 'SVNC-4001']) {
+    for (const code of ['SVNC-1001', 'SVNC-2001', 'SVNC-4001', 'SVNC-5001']) {
       assert.equal(diagnose(transport, code), undefined);
     }
   }
@@ -14,7 +14,7 @@ test('VNC, SSH tunnels and unknown transports never interpret SVNC error codes',
 test('connection errors have a specific heading and a separate next step in both languages', () => {
   for (const lang of ['zh-CN', 'en']) {
     setLocale(lang, { persist: false });
-    for (const code of ['0000', '1001', '1002', '1003', '1004', '2001', '2002', '2003', '3001', '3002', '3003']) {
+    for (const code of ['0000', '1001', '1002', '1003', '1004', '2001', '2002', '2003', '3001', '3002', '3003', '5001', '5002', '5003', '5004']) {
       const { title, hint, text } = diagnose('subsystem', 'SVNC-' + code);
       assert.ok(title && hint && title !== hint);
       assert.ok(text.includes(title) && text.includes(hint) && !text.includes('svnc.'));

@@ -47,7 +47,7 @@ func TestSVNCViewerAgainstSSH(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	host := identityFixture(t, "")
 	other := identityFixture(t, "")
-	for _, code := range []string{"SVNC-1001", "SVNC-1004", "SVNC-2001", "SVNC-2002", "SVNC-2003", "SVNC-3001", "SVNC-3002"} {
+	for _, code := range []string{"SVNC-1001", "SVNC-1004", "SVNC-2001", "SVNC-2002", "SVNC-2003", "SVNC-3001", "SVNC-3002", "SVNC-5001", "SVNC-5002", "SVNC-5003", "SVNC-5004"} {
 		t.Run(code, func(t *testing.T) {
 			listener, err := net.Listen("tcp4", "127.0.0.1:0")
 			if err != nil {
@@ -74,12 +74,22 @@ func TestSVNCViewerAgainstSSH(t *testing.T) {
 						}
 						return nil, nil
 					}}
+					if code[5] == '5' {
+						cfg.ServerVersion = "SSH-2.0-JumpVNC_confirm_15"
+					}
 					cfg.AddHostKey(host)
 					conn, chans, reqs, err := ssh.NewServerConn(raw, cfg)
 					if err != nil {
 						return
 					}
 					defer conn.Close()
+					if code[5] == '5' {
+						req := <-reqs
+						if req != nil && req.Type == "svnc-confirm@jumpvnc" {
+							req.Reply(true, []byte(code))
+						}
+						return
+					}
 					go ssh.DiscardRequests(reqs)
 					next, ok := <-chans
 					if !ok {

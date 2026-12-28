@@ -20,35 +20,41 @@ import (
 )
 
 type session struct {
-	id          string
-	started     time.Time
-	received    atomic.Int64
-	sent        atomic.Int64
-	rttMu       sync.RWMutex
-	rtt         time.Duration
-	rttAt       time.Time
-	rttHistory  []rttSample
-	ssh         *ssh.Client
-	pingChannel ssh.Channel
-	requestDone chan struct{}
-	failure     string
-	unlock      *desktopUnlock
-	globalMu    sync.Mutex // SSH global requests requiring replies share a single response queue.
-	filesMu     sync.Mutex
-	openingSFTP atomic.Bool
-	files       *sftp.Client
-	fileService FileService
-	bridge      *http.Server
-	ctx         context.Context
-	cancel      context.CancelFunc
-	closing     sync.Once
-	networkLost bool // Set once during close and read after closing.Do returns.
-	transfer    atomic.Pointer[activeTransfer]
-	paste       atomic.Pointer[clipboardSelection]
-	retry       *transferBatch // Only accessed by the active transfer.
+	screenOnly         atomic.Bool
+	notifyConfirmation func(string)
+	id                 string
+	started            time.Time
+	received           atomic.Int64
+	sent               atomic.Int64
+	rttMu              sync.RWMutex
+	rtt                time.Duration
+	rttAt              time.Time
+	rttHistory         []rttSample
+	ssh                *ssh.Client
+	pingChannel        ssh.Channel
+	requestDone        chan struct{}
+	failure            string
+	unlock             *desktopUnlock
+	globalMu           sync.Mutex // SSH global requests requiring replies share a single response queue.
+	filesMu            sync.Mutex
+	openingSFTP        atomic.Bool
+	files              *sftp.Client
+	fileService        FileService
+	bridge             *http.Server
+	ctx                context.Context
+	cancel             context.CancelFunc
+	closing            sync.Once
+	networkLost        bool // Set once during close and read after closing.Do returns.
+	transfer           atomic.Pointer[activeTransfer]
+	paste              atomic.Pointer[clipboardSelection]
+	retry              *transferBatch // Only accessed by the active transfer.
 }
 
 func openSession(p Profile) (*session, string, error) {
+	return openSessionWithConfirmation(context.Background(), p, nil)
+}
+
+func openSessionWithConfirmation(dial context.Context, p Profile, notify func(string)) (*session, string, error) {
 	p = p.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	if err := p.validateTransport(); err != nil {
@@ -79,7 +85,16 @@ func openSession(p Profile) (*session, string, error) {
 		return nil, "", err
 	}
 	s := &session{id: rand.Text(), started: time.Now(), ctx: ctx, cancel: cancel, ssh: client}
-	if p.Transport == "subsystem" && p.launchKey == nil {
+	stopDial := context.AfterFunc(dial, func() { client.Close() })
+	defer stopDial()
+	if p.Transport == "subsystem" {
+		s.notifyConfirmation = notify
+		if err := s.confirmDesktop(p); err != nil {
+			s.close()
+			return nil, "", err
+		}
+	}
+	if p.Transport == "subsystem" && p.launchKey == nil && !s.screenOnly.Load() {
 		target := p
 		target.SSHPassword, target.VNCPassword = "", ""
 		s.unlock = &desktopUnlock{target: target, fingerprint: fingerprint}
@@ -300,4 +315,44 @@ func (s *session) openDesktop(ctx context.Context, p Profile) (io.ReadWriteClose
 		return nil, errors.New("服务端拒绝 VNC subsystem；旧 Agent 可选择 VNC 协议并启用 SSH 隧道")
 	}
 	return channel, nil
+}
+
+func (s *session) confirmationStatus(value string) {
+	switch value {
+	case "view":
+		s.screenOnly.Store(true)
+	case "control", "15", "30", "60":
+	default:
+		return
+	}
+	if s.notifyConfirmation != nil {
+		s.notifyConfirmation(value)
+	}
+}
+
+func (s *session) confirmDesktop(p Profile) error {
+	seconds, found := strings.CutPrefix(string(s.ssh.ServerVersion()), "SSH-2.0-JumpVNC_confirm_")
+	if !found {
+		return nil
+	}
+	if seconds != "15" && seconds != "30" && seconds != "60" {
+		return p.connectionFailure("SVNC-5003", errors.New("unsupported confirmation timeout"))
+	}
+	s.confirmationStatus(seconds)
+	n, _ := strconv.Atoi(seconds)
+	timer := time.AfterFunc(time.Duration(n+5)*time.Second, func() { s.ssh.Close() })
+	defer timer.Stop()
+	ok, reply, err := s.ssh.SendRequest("svnc-confirm@jumpvnc", true, nil)
+	if err != nil || !ok {
+		return p.connectionFailure("SVNC-5003", errors.New("confirmation unavailable"))
+	}
+	switch result := string(reply); result {
+	case "view", "control":
+		s.confirmationStatus(result)
+		return nil
+	case "SVNC-5001", "SVNC-5002", "SVNC-5003", "SVNC-5004":
+		return p.connectionFailure(result, errors.New(result))
+	default:
+		return p.connectionFailure("SVNC-5003", errors.New("invalid confirmation response"))
+	}
 }

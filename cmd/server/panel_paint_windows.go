@@ -15,6 +15,11 @@ const (
 	panelLine         = 0xe8e9e6
 	panelSide         = 0xf8f9f7
 	panelWhite        = 0xffffff
+	serverPrimary     = 0x637811
+	serverDanger      = 0x383db2
+	serverDivider     = 0xe2e3dc
+	serverText        = 0x323123
+	serverSecondary   = 0x6a6759
 	panelHeaderHeight = 58
 	panelSidebarWidth = 232
 )
@@ -25,6 +30,13 @@ type panelDrawItem struct {
 	Window, DC                    uintptr
 	Rect                          panelRect
 	Data                          uintptr
+}
+
+// The window procedure receives a pointer to a DRAWITEMSTRUCT owned by Windows.
+func readPanelDrawItem(addr uintptr) (panelDrawItem, bool) {
+	var item panelDrawItem
+	err := windows.ReadProcessMemory(windows.CurrentProcess(), addr, (*byte)(unsafe.Pointer(&item)), unsafe.Sizeof(item), nil)
+	return item, err == nil
 }
 
 var (
@@ -45,14 +57,51 @@ func panelFill(dc uintptr, r panelRect, color uintptr) {
 	panelFillRect.Call(dc, uintptr(unsafe.Pointer(&r)), panelBrush(dc, color))
 }
 func panelButtonSurface(dc uintptr, r panelRect, fill, border uintptr) {
+	panelRoundedSurface(dc, r, fill, border, 4)
+}
+func panelRoundedSurface(dc uintptr, r panelRect, fill, border, radius uintptr) {
 	brush := panelBrush(dc, fill)
 	pen, _, _ := getStockObject.Call(19) // DC_PEN
 	oldPen, _, _ := panelSelect.Call(dc, pen)
 	oldBrush, _, _ := panelSelect.Call(dc, brush)
 	gdi32.NewProc("SetDCPenColor").Call(dc, border)
-	gdi32.NewProc("RoundRect").Call(dc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom), 8, 8)
+	gdi32.NewProc("RoundRect").Call(dc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom), 2*radius, 2*radius)
 	panelSelect.Call(dc, oldBrush)
 	panelSelect.Call(dc, oldPen)
+}
+
+func drawServerAction(d *panelDrawItem, primary, focus bool) {
+	bg, border, fg := uintptr(panelWhite), uintptr(serverDivider), uintptr(serverText)
+	switch {
+	case d.State&4 != 0: // ODS_DISABLED
+		fg = 0x858a85
+	case primary:
+		bg, fg = serverPrimary, panelWhite
+		if d.State&1 != 0 {
+			bg = 0x4b5a09
+		}
+		border = bg
+	case d.State&1 != 0: // ODS_SELECTED
+		bg = panelMint
+	}
+	r := d.Rect
+	panelFill(d.DC, r, panelWhite)
+	if focus && d.State&0x10 != 0 { // ODS_FOCUS
+		border = serverPrimary
+		if primary {
+			border = 0x4b5a09
+		}
+	}
+	panelRoundedSurface(d.DC, r, bg, border, 6)
+	if focus && d.State&0x10 != 0 {
+		inner := panelRect{r.Left + 1, r.Top + 1, r.Right - 1, r.Bottom - 1}
+		panelRoundedSurface(d.DC, inner, bg, border, 5)
+	}
+	font, _, _ := sendMessage.Call(d.Window, 0x0031, 0, 0) // WM_GETFONT
+	prev, _, _ := panelSelect.Call(d.DC, font)
+	panelTextMode.Call(d.DC, 1)
+	panelText(d.DC, controlText(d.Window), r, fg, 0x25)
+	panelSelect.Call(d.DC, prev)
 }
 
 func (p *managementWindow) paintBackground(dc uintptr) {
@@ -64,6 +113,11 @@ func (p *managementWindow) paintBackground(dc uintptr) {
 	}
 	panelFill(dc, panelRect{0, panelHeaderHeight, panelSidebarWidth, managementHeight}, panelSide)
 	panelFill(dc, panelRect{panelSidebarWidth - 1, panelHeaderHeight, panelSidebarWidth, managementHeight}, panelLine)
+	if p.layout.current == idSectionConfirm {
+		for _, y := range []int32{218, 330} {
+			panelFill(dc, panelRect{268, y, 720, y + 1}, serverDivider)
+		}
+	}
 }
 
 func (p *managementWindow) controlBrush(dc, h uintptr) uintptr {
@@ -73,6 +127,12 @@ func (p *managementWindow) controlBrush(dc, h uintptr) uintptr {
 	}
 	if p.layout.headings[h] || h == p.remote.info {
 		fg = panelInk
+	}
+	if p.layout.current == idSectionConfirm && !p.layout.side[h] {
+		fg = serverText
+		if h == p.confirmHint || h == p.confirmWaitHint {
+			fg = serverSecondary
+		}
 	}
 	if h == p.status && controlText(h) == "服务 · 运行中" {
 		fg = panelGreen
@@ -86,6 +146,10 @@ func (p *managementWindow) controlBrush(dc, h uintptr) uintptr {
 	if h == p.passwordCurrent {
 		bg = panelSide
 	}
+	return serverControlBrush(dc, fg, bg)
+}
+
+func serverControlBrush(dc, fg, bg uintptr) uintptr {
 	panelSetTextColor.Call(dc, fg)
 	gdi32.NewProc("SetBkColor").Call(dc, bg)
 	return panelBrush(dc, bg)
@@ -124,6 +188,10 @@ func (p *managementWindow) updateFocusCue(msg windowMessage) {
 }
 
 func (p *managementWindow) drawItem(d *panelDrawItem) bool {
+	if d.Type == 4 && d.ID == idConfirmSave {
+		drawServerAction(d, true, p.layout.keyboardFocus)
+		return true
+	}
 	if d.Type != 2 && d.Type != 4 {
 		return false
 	} // ODT_LISTBOX, ODT_BUTTON
@@ -173,7 +241,7 @@ func (p *managementWindow) drawItem(d *panelDrawItem) bool {
 		panelFill(d.DC, panelRect{r.Left + 4, r.Bottom - 7, r.Right - 4, r.Bottom - 6}, fg)
 	} else {
 		id := uintptr(d.ID)
-		section := id == idSectionService || id == idSectionFiles || id == idSectionAccess || id == idSectionAdvanced
+		section := id == idSectionService || id == idSectionConfirm || id == idSectionFiles || id == idSectionAccess || id == idSectionAdvanced
 		tab := id == menuConnections || id == idRemoteBack || id == menuAbout
 		selected := id == p.layout.current || (id == idRemoteBack && p.layout.current != menuConnections && p.layout.current != menuAbout)
 		if id == idSectionAdvanced && p.layout.current >= idSectionSSH && p.layout.current <= idSectionPassword {

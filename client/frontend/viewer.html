@@ -195,6 +195,7 @@
   <main class="workspace">
     <section class="desktop" aria-label="远程桌面" data-i18n-aria-label="viewer.desktop.label">
       <div id="vnc-screen" hidden></div>
+      <span id="view-only-indicator" data-i18n="svnc.ViewOnly" hidden>仅查看</span>
       <button id="end-pan" type="button" hidden><span data-i18n="viewer.display.done">结束平移</span><kbd>Esc</kbd></button>
       <div id="unlock-shortcut" hidden>
         <p id="unlock-message" role="alert" hidden></p>
@@ -224,6 +225,8 @@
           <h2 id="state-title" data-i18n="viewer.state.connecting">正在连接</h2>
           <p id="state-endpoint"></p>
           <p id="state-error" role="alert" hidden></p>
+          <p id="confirmation-countdown" hidden></p>
+          <button id="cancel-confirmation" type="button" data-i18n="svnc.Cancel" hidden>取消连接</button>
           <button id="cancel-reconnect" type="button" data-i18n="viewer.state.cancelReconnect" hidden>取消重连</button>
           <div id="state-actions" hidden>
             <button id="reconnect" class="primary" type="button">

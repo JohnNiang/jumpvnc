@@ -150,7 +150,7 @@ bool notify(rfbClientPtr cl, bool started) {
 }
 
 void svncAudioOffer(rfbClientPtr cl, rfbBool offered) {
-    if (!offered) { peers.erase(cl); return; }
+    if (!offered || svncScreenOnly(cl)) { peers.erase(cl); return; }
     if (!peers.emplace(cl, Peer{}).second) return;
     // An empty framebuffer rectangle acknowledges the negotiated QEMU Audio pseudo-encoding (-259).
     const unsigned char ack[]{0,0,0,1, 0,0,0,0,0,0,0,0, 0xff,0xff,0xfe,0xfd};

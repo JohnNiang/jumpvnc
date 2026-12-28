@@ -101,12 +101,20 @@ func (s *Server) authConfig(log *slog.Logger) *ssh.ServerConfig {
 	if s.cfg.SSH.PasswordFile != "" {
 		cfg.PublicKeyCallback = nil
 		cfg.PasswordCallback = func(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+			if conn.User() == s.cfg.SSH.User && s.cfg.VNC.ConfirmationEnabled() {
+				if _, ok := s.tickets.Load(string(password)); ok {
+					return &ssh.Permissions{Extensions: map[string]string{"files": string(password)}}, nil
+				}
+			}
 			candidate := sha256.Sum256(password)
 			if conn.User() != s.cfg.SSH.User || subtle.ConstantTimeCompare(candidate[:], s.passwordHash[:]) != 1 {
 				return nil, errors.New("invalid SVNC credentials")
 			}
 			return &ssh.Permissions{Extensions: map[string]string{"fingerprint": s.HostFingerprint()}}, nil
 		}
+	}
+	if s.cfg.VNC.ConfirmationEnabled() {
+		cfg.ServerVersion = fmt.Sprintf("SSH-2.0-JumpVNC_confirm_%d", s.cfg.VNC.ConfirmationSeconds())
 	}
 	cfg.AddHostKey(s.signer)
 	return cfg

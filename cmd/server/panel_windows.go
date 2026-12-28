@@ -60,6 +60,7 @@ const (
 	cbAddString       = 0x0143
 	cbGetCurSel       = 0x0147
 	cbSetCurSel       = 0x014e
+	cbnSelChange      = 1
 	enChange          = 0x0300
 	swHide            = 0
 	swRestore         = 9
@@ -83,6 +84,8 @@ var (
 )
 
 type managementWindow struct {
+	confirmMode, confirmSeconds, confirmSave, confirmHint           uintptr
+	confirmWaitHint                                                 uintptr
 	window, status, start, stop, restart, lastError, version        uintptr
 	sshListenInput, sshUserInput, sshSave, fingerprint              uintptr
 	accessInfo, accessUser, accessPassword, accessGrant, accessHint uintptr
@@ -121,12 +124,16 @@ func (t *windowsTray) openPanelPage(about bool) {
 		t.showConnections(true)
 		t.refreshAbout()
 	}
-	showWindow.Call(t.panel.window, swRestore)
+	showServerWindow(t.panel.window)
+}
+
+func showServerWindow(hwnd uintptr) {
+	showWindow.Call(hwnd, swRestore)
 	// The launcher can override the process's first ShowWindow call with SW_HIDE.
-	if visible, _, _ := isWindowVisible.Call(t.panel.window); visible == 0 {
-		showWindow.Call(t.panel.window, swRestore)
+	if visible, _, _ := isWindowVisible.Call(hwnd); visible == 0 {
+		showWindow.Call(hwnd, swRestore)
 	}
-	setForegroundWindow.Call(t.panel.window)
+	setForegroundWindow.Call(hwnd)
 }
 
 func (t *windowsTray) createPanel() error {
@@ -177,6 +184,9 @@ func (t *windowsTray) updatePanel() {
 	setControlEnabled(t.panel.restart, t.service.canStop())
 	setControlEnabled(t.panel.lastError, t.service.currentError() != nil || t.registration != nil)
 	canApply := t.canApplyPanelSettings()
+	if t.panel.confirmSave != 0 {
+		setControlEnabled(t.panel.confirmSave, canApply && t.panel.rootEnabled)
+	}
 	setControlEnabled(t.panel.sshSave, canApply && t.panel.rootEnabled)
 	if canApply {
 		t.panel.updateRootSave()
@@ -223,10 +233,7 @@ func (t *windowsTray) panelProc(hwnd uintptr, message uint32, wParam, lParam uin
 			return t.panel.controlBrush(wParam, lParam)
 		}
 	case 0x002b: // WM_DRAWITEM
-		// Windows owns the DRAWITEMSTRUCT for the duration of this callback.
-		var item panelDrawItem
-		err := windows.ReadProcessMemory(windows.CurrentProcess(), lParam, (*byte)(unsafe.Pointer(&item)), unsafe.Sizeof(item), nil)
-		if err == nil && t.panel.drawItem(&item) {
+		if item, ok := readPanelDrawItem(lParam); ok && t.panel.drawItem(&item) {
 			return 1
 		}
 	case 0x0002: // WM_DESTROY
@@ -259,8 +266,12 @@ func (t *windowsTray) panelProc(hwnd uintptr, message uint32, wParam, lParam uin
 			t.panel.updatePasswordSave()
 			return 0
 		}
-		if command == idSFTPMode && notification == 1 {
+		if command == idSFTPMode && notification == cbnSelChange {
 			t.panel.updateRootSave()
+			return 0
+		}
+		if command == idConfirmMode && notification == cbnSelChange && t.panel.confirmMode != 0 {
+			t.panel.updateConfirmation()
 			return 0
 		}
 		if t.panel.remote.visible && command == idRemoteList && notification == 1 {
@@ -284,7 +295,7 @@ func (t *windowsTray) panelProc(hwnd uintptr, message uint32, wParam, lParam uin
 				t.refreshPanelSettings(true)
 			}
 			t.showConnections(false)
-		case idSectionService, idSectionSSH, idSectionPassword, idSectionFiles, idSectionAccess, idSectionAdvanced:
+		case idSectionService, idSectionSSH, idSectionPassword, idSectionFiles, idSectionAccess, idSectionAdvanced, idSectionConfirm:
 			if !t.panel.remote.visible {
 				t.setPanelPage(command)
 			}
@@ -298,6 +309,8 @@ func (t *windowsTray) panelProc(hwnd uintptr, message uint32, wParam, lParam uin
 			if t.panel.rootEnabled {
 				t.browsePanelRoot()
 			}
+		case idConfirmSave:
+			t.saveConfirmation()
 		case idSSHSave:
 			t.savePanelSSH()
 		case idConnectionCopy, idAccessPassword:

@@ -184,13 +184,21 @@ func (v *Viewer) Connect(ctx context.Context, p Profile) (Connection, error) {
 	return c, viewerError(err)
 }
 
+var confirmationStatus = mygo.NewEvent[string]("svnc-confirmation")
+
 func (v *Viewer) connect(ctx context.Context, p Profile) (Connection, error) {
+	page := mygo.CallerPage(ctx)
+	notify := func(status string) {
+		if page != nil {
+			confirmationStatus.EmitPage(page, status)
+		}
+	}
 	state, err := v.caller(ctx)
 	if err != nil {
 		return Connection{}, err
 	}
 	if state.launch != nil {
-		c, err := state.desktop.Connect(state.launch.profile)
+		c, err := state.desktop.connect(state.launch.profile, notify)
 		if _, closed := v.caller(ctx); closed != nil {
 			state.desktop.Disconnect()
 			return Connection{}, closed
@@ -212,7 +220,7 @@ func (v *Viewer) connect(ctx context.Context, p Profile) (Connection, error) {
 	if len(missing) != 0 {
 		return Connection{Auth: &AuthChallenge{Fields: missing, Message: "未找到保存的密码，请重新填写"}}, nil
 	}
-	connection, err := state.desktop.Connect(p)
+	connection, err := state.desktop.connect(p, notify)
 	if _, closed := v.caller(ctx); closed != nil {
 		state.desktop.Disconnect()
 		return Connection{}, closed
