@@ -164,17 +164,11 @@ public:
     }
 
     bool isAvailable() const override {
-        return captureState_ == CaptureState::Active && captureSession_ != nullptr &&
-               captureReady_ && !captureStopped_;
-    }
-
-    bool initRejectedByUser() const override {
-        return initRejectedByUser_;
+        return captureState_ == CaptureState::Active && captureSession_ && captureReady_;
     }
 
     bool init(bool viewOnly, int &width, int &height, std::string &error) override {
         viewOnly_ = viewOnly;
-        initRejectedByUser_ = false;
         display_ = wl_display_connect(nullptr);
         if (!display_) {
             error = "Cannot connect to Wayland display; run as the logged-in desktop user with WAYLAND_DISPLAY.";
@@ -216,10 +210,13 @@ public:
             return false;
         }
         if (!waitForInitialFrame(5000)) {
-            if (captureState_ == CaptureState::StoppedByUser) {
-                initRejectedByUser_ = true;
-                error = "Wayland capture session was stopped by the user or compositor.";
-            } else if (noSupportedShmFormat_) {
+            if (captureState_ == CaptureState::StoppedByUser || captureState_ == CaptureState::OutputDisconnected) {
+                // Keep RFB alive so a supervisor restart cannot undo a stop or select another output.
+                width = 1280;
+                height = 720;
+                return true;
+            }
+            if (noSupportedShmFormat_) {
                 error = "Wayland compositor advertised no supported SHM capture format.";
             } else {
                 error = "Timed out waiting for initial Wayland capture frame.";
@@ -250,7 +247,6 @@ public:
         captureState_ = CaptureState::Idle;
         capturedOutputId_ = {};
         otherOutputsAtDisconnect_.clear();
-        stoppedOutputName_ = 0;
         destroyClipboard();
         destroyVirtualInput();
         if (pointer_) {
@@ -301,12 +297,10 @@ public:
 
     bool processEvents(rfbScreenInfoPtr screen, std::vector<char> &pixels) override {
         if (!pumpWaylandNonBlocking()) return false;
-        if (captureState_ == CaptureState::StoppedByUser && captureSession_) {
-            destroyCaptureSession();
-        }
+        if (!isAvailable()) return true;
         pollClipboardRead();
         svncBroadcastClipboardIfReady(screen, pendingClipboard_.text, pendingClipboard_.dirty);
-        if (screen && screen->clientHead && captureState_ == CaptureState::Active) {
+        if (screen && screen->clientHead) {
             applyReadyFrame(screen, pixels);
             applyCursorUpdates(screen);
         }
@@ -325,10 +319,6 @@ public:
                 }
             }
         }
-        if (captureState_ == CaptureState::StoppedByUser) {
-            if (captureSession_) destroyCaptureSession();
-            return false;
-        }
         if (captureState_ == CaptureState::OutputDisconnected) {
             OutputInfo *reconnected = findReconnectedOriginalOutput();
             if (!reconnected || !startCaptureOnOutput(*reconnected)) {
@@ -341,7 +331,7 @@ public:
             submitCaptureFrame();
         }
         applyReadyFrame(screen, pixels);
-        return captureReady_ && !captureStopped_;
+        return isAvailable();
     }
 
     void pollCursor(rfbScreenInfoPtr screen) override {
@@ -521,7 +511,7 @@ public:
     }
 
     void setClipboardText(const std::string &utf8Text) override {
-        if (!dataControlMgr_ || !dataDevice_) return;
+        if (!isAvailable() || !dataControlMgr_ || !dataDevice_) return;
         invalidatePendingClipboard();
 
         auto *holder = new ClipboardSourceHolder{this, nullptr, utf8Text};
@@ -835,8 +825,8 @@ private:
             }
         }
         destroyCaptureSession();
+        invalidatePendingClipboard();
         captureState_ = CaptureState::OutputDisconnected;
-        stoppedOutputName_ = 0;
         fprintf(stderr, "wayland.output: shared output disconnected; waiting for original output to reconnect\n");
     }
 
@@ -845,7 +835,6 @@ private:
         activeOutputName_ = out.globalName;
         capturedOutputId_ = out.identity;
         otherOutputsAtDisconnect_.clear();
-        stoppedOutputName_ = 0;
         noSupportedShmFormat_ = false;
         captureSource_ = ext_output_image_capture_source_manager_v1_create_source(captureSourceMgr_, out.output);
         if (!captureSource_) return false;
@@ -904,7 +893,6 @@ private:
         frameInFlight_ = false;
         frameReady_ = false;
         captureReady_ = false;
-        captureStopped_ = false;
         bufferHasFullCopy_ = false;
         needReallocBuffer_ = true;
         pendingWidth_ = pendingHeight_ = 0;
@@ -925,7 +913,7 @@ private:
     }
 
     bool submitCaptureFrame() {
-        if (!captureSession_ || !captureReady_ || frameInFlight_ || captureStopped_) return false;
+        if (!isAvailable() || frameInFlight_) return false;
         if (needReallocBuffer_ || frameBuf_.width != targetWidth_ || frameBuf_.height != targetHeight_ ||
             frameBuf_.format != targetShmFormat_) {
             if (!frameBuf_.allocate(shm_, targetWidth_, targetHeight_, targetShmFormat_)) {
@@ -978,18 +966,28 @@ private:
         return true;
     }
 
+    bool dispatchWaylandPending() {
+        if (wl_display_dispatch_pending(display_) < 0) return false;
+        // Only a global_remove in the same batch can identify a stop as an unplug.
+        if (captureState_ == CaptureState::StoppedByUser && captureSession_) {
+            destroyCaptureSession();
+            fprintf(stderr, "%s\n", unavailableMessage());
+        }
+        return true;
+    }
+
     bool waitForInitialFrame(uint64_t timeoutMs) {
         const uint64_t deadline = svncMonotonicMillis() + timeoutMs;
         int wlFd = wl_display_get_fd(display_);
         while (svncMonotonicMillis() < deadline) {
-            if (captureStopped_ || noSupportedShmFormat_) return false;
+            if (captureState_ != CaptureState::Active || noSupportedShmFormat_) return false;
             if (captureReady_ && !frameInFlight_ && !frameReady_) {
                 if (!submitCaptureFrame()) return false;
             }
             if (frameReady_) return true;
 
             while (wl_display_prepare_read(display_) != 0) {
-                if (wl_display_dispatch_pending(display_) < 0) return false;
+                if (!dispatchWaylandPending()) return false;
             }
             if (wl_display_flush(display_) < 0 && errno != EAGAIN) {
                 wl_display_cancel_read(display_);
@@ -1004,7 +1002,7 @@ private:
             int rc = poll(&pfd, 1, static_cast<int>(std::min<uint64_t>(deadline - now, 50)));
             if (rc > 0) {
                 if (wl_display_read_events(display_) < 0) return false;
-                if (wl_display_dispatch_pending(display_) < 0) return false;
+                if (!dispatchWaylandPending()) return false;
             } else {
                 wl_display_cancel_read(display_);
                 if (rc < 0 && errno != EINTR) return false;
@@ -1015,16 +1013,16 @@ private:
 
     bool pumpWaylandNonBlocking() {
         if (!display_) return false;
-        if (wl_display_dispatch_pending(display_) < 0) return false;
+        if (!dispatchWaylandPending()) return false;
         if (wl_display_flush(display_) < 0 && errno != EAGAIN) return false;
         while (wl_display_prepare_read(display_) != 0) {
-            if (wl_display_dispatch_pending(display_) < 0) return false;
+            if (!dispatchWaylandPending()) return false;
         }
         struct pollfd pfd{wl_display_get_fd(display_), POLLIN, 0};
         int rc = poll(&pfd, 1, 0);
         if (rc > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP))) {
             if (wl_display_read_events(display_) < 0) return false;
-            if (wl_display_dispatch_pending(display_) < 0) return false;
+            if (!dispatchWaylandPending()) return false;
         } else {
             wl_display_cancel_read(display_);
         }
@@ -1128,12 +1126,10 @@ private:
         for (auto it = self->outputs_.begin(); it != self->outputs_.end(); ++it) {
             if (*it && (*it)->globalName == name) {
                 const bool wasActive = (self->activeOutputName_ == name);
-                const bool wasJustStopped =
-                    (self->captureState_ == CaptureState::StoppedByUser && self->stoppedOutputName_ == name);
                 if ((*it)->output) wl_output_destroy((*it)->output);
                 self->outputs_.erase(it);
                 self->otherOutputsAtDisconnect_.erase(name);
-                if (wasActive || wasJustStopped) {
+                if (wasActive) {
                     self->enterOutputDisconnected(name);
                 }
                 break;
@@ -1224,19 +1220,10 @@ private:
     }
     static void onCaptureStopped(void *data, ext_image_copy_capture_session_v1 *) {
         auto *self = static_cast<WaylandBackend *>(data);
-        self->captureStopped_ = true;
+        if (self->captureState_ != CaptureState::Active) return;
+        self->captureState_ = CaptureState::StoppedByUser;
         self->captureReady_ = false;
-        self->stoppedOutputName_ = self->activeOutputName_;
-        if (self->captureState_ == CaptureState::Active) {
-            if (!self->findOutputByGlobalName(self->activeOutputName_)) {
-                self->enterOutputDisconnected(self->activeOutputName_);
-            } else {
-                // Per ext-image-copy-capture-v1, stopped may indicate the user ended capture;
-                // do not automatically recreate the session unless global_remove proves output unplug.
-                self->captureState_ = CaptureState::StoppedByUser;
-                fprintf(stderr, "wayland.capture: session stopped by compositor; capture halted\n");
-            }
-        }
+        self->invalidatePendingClipboard();
     }
 
     // Main capture frame listener
@@ -1266,16 +1253,7 @@ private:
         if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS) {
             self->needReallocBuffer_ = true;
         } else if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED) {
-            self->captureStopped_ = true;
-            self->captureReady_ = false;
-            self->stoppedOutputName_ = self->activeOutputName_;
-            if (self->captureState_ == CaptureState::Active) {
-                if (!self->findOutputByGlobalName(self->activeOutputName_)) {
-                    self->enterOutputDisconnected(self->activeOutputName_);
-                } else {
-                    self->captureState_ = CaptureState::StoppedByUser;
-                }
-            }
+            onCaptureStopped(self, self->captureSession_);
         }
     }
 
@@ -1328,7 +1306,7 @@ private:
     static void onCursorStopped(void *data, ext_image_copy_capture_session_v1 *) {
         auto *self = static_cast<WaylandBackend *>(data);
         self->cursorConstraintsReady_ = false;
-        if (!self->captureStopped_ && !self->cursorSessionUnsupported_) {
+        if (self->captureState_ == CaptureState::Active && !self->cursorSessionUnsupported_) {
             fprintf(stderr, "wayland.cursor: cursor capture stopped; falling back to composited cursor\n");
             self->cursorSessionUnsupported_ = true;
             self->needFallbackPaintCursors_ = true;
@@ -1387,6 +1365,7 @@ private:
         std::unique_ptr<OfferInfo> info(it->second);
         self->pendingOffers_.erase(it);
         self->currentSelectionOffer_ = offer;
+        if (self->captureState_ != CaptureState::Active) return;
 
         // Ignore our own selection echo.
         for (const auto &m : info->mimes) {
@@ -1432,7 +1411,9 @@ private:
     }
     static void onDataSourceSend(void *data, ext_data_control_source_v1 *, const char *, int32_t fd) {
         auto *holder = static_cast<ClipboardSourceHolder *>(data);
-        svncWriteAllNonBlocking(fd, holder->text, svncMonotonicMillis, 200);
+        if (holder->backend->isAvailable()) {
+            svncWriteAllNonBlocking(fd, holder->text, svncMonotonicMillis, 200);
+        }
         close(fd);
     }
     static void onDataSourceCancelled(void *data, ext_data_control_source_v1 *source) {
@@ -1525,7 +1506,6 @@ private:
     };
 
     bool viewOnly_ = false;
-    bool initRejectedByUser_ = false;
     wl_display *display_ = nullptr;
     wl_registry *registry_ = nullptr;
     wl_shm *shm_ = nullptr;
@@ -1543,7 +1523,6 @@ private:
     // Main screen capture state
     CaptureState captureState_ = CaptureState::Idle;
     uint32_t activeOutputName_ = 0;
-    uint32_t stoppedOutputName_ = 0;
     SvncWaylandOutputIdentity capturedOutputId_;
     std::set<uint32_t> otherOutputsAtDisconnect_;
     bool noSupportedShmFormat_ = false;
@@ -1555,7 +1534,6 @@ private:
     uint32_t targetWidth_ = 0, targetHeight_ = 0, targetShmFormat_ = 0;
     uint32_t frameTransform_ = kSvncTransformNormal;
     bool captureReady_ = false;
-    bool captureStopped_ = false;
     bool needReallocBuffer_ = true;
     bool bufferHasFullCopy_ = false;
     bool frameInFlight_ = false;

@@ -15,6 +15,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 inline constexpr uint32_t kSvncMaxDimension = 16384;
@@ -175,6 +176,12 @@ inline bool svncValidateCursorMetaBounds(size_t metaSize, size_t cursorStructSiz
     return true;
 }
 
+// Only a new pixel buffer can repair skipped changes, even if an older staged frame is displayed.
+inline bool svncTakePipeWireRefresh(bool &pending, bool skippedPixels, bool hasPixels) {
+    if (skippedPixels) pending = true;
+    return hasPixels && std::exchange(pending, false);
+}
+
 struct SvncPipeWireFrameBounds {
     uint32_t bufW = 0;
     uint32_t bufH = 0;
@@ -274,20 +281,10 @@ struct SvncWaylandOutputIdentity {
 inline bool svncWaylandOutputMatches(const SvncWaylandOutputIdentity &saved,
                                      const SvncWaylandOutputIdentity &candidate) {
     if (!saved.hasReliableIdentity() || !candidate.hasReliableIdentity()) return false;
-    if (!saved.name.empty() || !candidate.name.empty()) {
-        if (saved.name != candidate.name) return false;
-        if (!saved.make.empty() && !candidate.make.empty() && saved.make != candidate.make) return false;
-        if (!saved.model.empty() && !candidate.model.empty() && saved.model != candidate.model) return false;
-        return true;
-    }
-    if (!saved.description.empty() && !candidate.description.empty()) {
-        return saved.description == candidate.description;
-    }
-    if (!saved.make.empty() && !saved.model.empty() &&
-        !candidate.make.empty() && !candidate.model.empty()) {
-        return saved.make == candidate.make && saved.model == candidate.model;
-    }
-    return false;
+    return saved.name == candidate.name &&
+           (saved.make.empty() || saved.make == candidate.make) &&
+           (saved.model.empty() || saved.model == candidate.model) &&
+           (saved.description.empty() || saved.description == candidate.description);
 }
 
 enum class SvncWaylandBackendMode {
@@ -311,12 +308,6 @@ inline SvncWaylandBackendMode svncParseWaylandBackendMode(const char *overrideMo
     return SvncWaylandBackendMode::Auto;
 }
 
-enum class SvncInitFailureKind {
-    None,
-    Technical,
-    UserRejected,
-};
-
 enum class SvncSelectedWaylandBackend {
     None,
     Direct,
@@ -325,7 +316,6 @@ enum class SvncSelectedWaylandBackend {
 
 struct SvncWaylandInitAttempt {
     bool ok = false;
-    SvncInitFailureKind failure = SvncInitFailureKind::None;
     std::string error;
 };
 
@@ -362,7 +352,7 @@ inline SvncSelectedWaylandBackend svncSelectAndInitWaylandBackend(
     if (haveDirect && supportsDirect()) {
         SvncWaylandInitAttempt directRes = tryDirect();
         if (directRes.ok) return SvncSelectedWaylandBackend::Direct;
-        if (directRes.failure == SvncInitFailureKind::UserRejected || !havePortal) {
+        if (!havePortal) {
             errorOut = directRes.error;
             return SvncSelectedWaylandBackend::None;
         }
@@ -412,47 +402,26 @@ inline bool svncPortalIsPending(SvncPortalState s) {
 }
 
 struct SvncPortalLifecycle {
-    static constexpr uint64_t kLockCorrelationWindowMs = 2000;
-
     SvncPortalState state = SvncPortalState::Idle;
     bool screenLocked = false;
     bool closeWaitingClients = false;
-    uint64_t pendingLockCloseMs = 0;
 
-    void onSessionClosed(bool lockedNow, uint64_t nowMs, bool &stashTokenForLock) {
-        if (lockedNow) screenLocked = true;
-        if (screenLocked) {
-            state = SvncPortalState::SuspendedForLock;
-            pendingLockCloseMs = 0;
-            stashTokenForLock = false;
-        } else {
-            // GNOME Shell emits Session.Closed ~300 ms before ScreenSaver.ActiveChanged(true).
-            // Enter StoppedByUser immediately (halting capture/input and disallowing auto-resume),
-            // and stash the restore token briefly so a lock signal arriving within the window
-            // promotes this to SuspendedForLock instead of discarding the token.
-            state = SvncPortalState::StoppedByUser;
-            pendingLockCloseMs = nowMs ? nowMs : 1;
-            stashTokenForLock = true;
+    void onSessionClosed() {
+        if (!screenLocked && svncPortalIsPending(state)) {
+            onAuthorizationDenied();
+            return;
         }
+        // A later lock signal cannot distinguish a lock from an explicit stop.
+        state = screenLocked ? SvncPortalState::SuspendedForLock : SvncPortalState::StoppedByUser;
     }
 
-    bool expirePendingStopToken(uint64_t nowMs) {
-        if (pendingLockCloseMs != 0 && nowMs >= pendingLockCloseMs + kLockCorrelationWindowMs) {
-            pendingLockCloseMs = 0;
-            return true;
-        }
-        return false;
-    }
-
-    void onAuthorizationDenied(bool hasClients, bool &clearRestoreToken) {
+    void onAuthorizationDenied() {
         state = SvncPortalState::Denied;
-        pendingLockCloseMs = 0;
-        clearRestoreToken = true;
-        if (hasClients) closeWaitingClients = true;
+        // Include viewers that just finished authentication in the previous RFB poll.
+        closeWaitingClients = true;
     }
 
     void onTechnicalFailure(bool lockedNow, bool hasClients) {
-        pendingLockCloseMs = 0;
         if (lockedNow) {
             screenLocked = true;
             state = SvncPortalState::SuspendedForLock;
@@ -462,19 +431,9 @@ struct SvncPortalLifecycle {
         if (hasClients) closeWaitingClients = true;
     }
 
-    bool onScreenLockChanged(bool locked, uint64_t nowMs, bool hasRestoreToken,
-                             bool hasStashedToken, bool &promoteStashedToken) {
-        promoteStashedToken = false;
+    bool onScreenLockChanged(bool locked, bool hasRestoreToken) {
         screenLocked = locked;
-        if (locked) {
-            if (state == SvncPortalState::StoppedByUser && pendingLockCloseMs != 0 &&
-                hasStashedToken && nowMs <= pendingLockCloseMs + kLockCorrelationWindowMs) {
-                state = SvncPortalState::SuspendedForLock;
-                pendingLockCloseMs = 0;
-                promoteStashedToken = true;
-            }
-            return false;
-        }
+        if (locked) return false;
         if (state == SvncPortalState::SuspendedForLock && hasRestoreToken) {
             state = SvncPortalState::Idle;
             return true;
@@ -483,21 +442,14 @@ struct SvncPortalLifecycle {
     }
 
     bool onNewAuthenticatedClient(bool lockedNow) {
-        if (lockedNow) {
-            screenLocked = true;
-            return false;
-        }
+        screenLocked = lockedNow;
+        if (lockedNow) return false;
         if (state == SvncPortalState::SuspendedForLock) {
-            // Screen is now unlocked even if an unlock signal was missed.
-            screenLocked = false;
             state = SvncPortalState::Idle;
             return true;
         }
-        if (state == SvncPortalState::StoppedByUser) {
-            pendingLockCloseMs = 0;
-            return true;
-        }
-        return state == SvncPortalState::Denied ||
+        return state == SvncPortalState::StoppedByUser ||
+               state == SvncPortalState::Denied ||
                state == SvncPortalState::Failed ||
                state == SvncPortalState::Idle;
     }

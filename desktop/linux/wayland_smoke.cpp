@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "backend.h"
 #include "wayland_helpers.h"
 #include <chrono>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <string>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -129,6 +131,15 @@ static void testCursorBounds() {
            "cursor 384x384 truncated rejected");
 }
 
+static void testPipeWireRefresh() {
+    bool pending = false;
+    expect(!svncTakePipeWireRefresh(pending, false, true), "ordinary frame uses damage");
+    expect(!svncTakePipeWireRefresh(pending, true, false) && pending, "invalid frame defers refresh");
+    expect(!svncTakePipeWireRefresh(pending, false, false) && pending, "cursor-only buffer keeps refresh");
+    expect(svncTakePipeWireRefresh(pending, false, true) && !pending, "next pixel frame refreshes once");
+    expect(svncTakePipeWireRefresh(pending, true, true) && !pending, "dropped frame forces latest full copy");
+}
+
 static void testPipeWireFrameBoundsAndMapOffset() {
     // Tight frame: 10x4, stride=40
     SvncPipeWireFrameBounds b{};
@@ -145,6 +156,9 @@ static void testPipeWireFrameBoundsAndMapOffset() {
     b.maxSize = 160;
     size_t req = 0;
     expect(svncValidatePipeWireFrameBounds(b, &req) && req == 160, "valid tight PipeWire frame");
+    b.stride = -40;
+    expect(!svncValidatePipeWireFrameBounds(b), "negative PipeWire stride rejected");
+    b.stride = 40;
 
     // Truncated chunkSize even though maxSize is large enough
     b.maxSize = 4096;
@@ -241,11 +255,14 @@ static void testWaylandOutputMatching() {
     SvncWaylandOutputIdentity hdmi1{"HDMI-A-1", "LG UltraFine", "LG", "27MD5KL"};
     SvncWaylandOutputIdentity dp1Replugged{"DP-1", "Dell U2720Q", "Dell Inc.", "DELL U2720Q"};
     SvncWaylandOutputIdentity dp1DifferentMonitor{"DP-1", "Samsung G7", "Samsung", "Odyssey G7"};
+    SvncWaylandOutputIdentity dp1SameModel{"DP-1", "Dell U2720Q #2", "Dell Inc.", "DELL U2720Q"};
     SvncWaylandOutputIdentity unnamed{};
 
     expect(svncWaylandOutputMatches(dp1, dp1Replugged), "replugged original output matches");
     expect(!svncWaylandOutputMatches(dp1, hdmi1), "other monitor in dual-monitor setup does not match");
     expect(!svncWaylandOutputMatches(dp1, dp1DifferentMonitor), "different monitor on same port does not match");
+    expect(!svncWaylandOutputMatches(dp1, dp1SameModel), "same port and model with conflicting description");
+    expect(!svncWaylandOutputMatches(dp1, {"DP-1", "", "", ""}), "missing monitor identity on the same port");
     expect(!svncWaylandOutputMatches(unnamed, unnamed), "empty output identity never matches");
 
     // Fallback without wl_output v4 name
@@ -266,11 +283,11 @@ static void testWaylandAutoFallback() {
         [] { return true; },
         [&] {
             ++directCalls;
-            return SvncWaylandInitAttempt{false, SvncInitFailureKind::Technical, "no SHM format"};
+            return SvncWaylandInitAttempt{false, "no SHM format"};
         },
         [&] {
             ++portalCalls;
-            return SvncWaylandInitAttempt{true, SvncInitFailureKind::None, {}};
+            return SvncWaylandInitAttempt{true, {}};
         },
         err);
     expect(sel == SvncSelectedWaylandBackend::Portal && directCalls == 1 && portalCalls == 1,
@@ -283,15 +300,15 @@ static void testWaylandAutoFallback() {
         [] { return true; },
         [&] {
             ++directCalls;
-            return SvncWaylandInitAttempt{false, SvncInitFailureKind::UserRejected, "stopped by user"};
+            return SvncWaylandInitAttempt{true, {}};
         },
         [&] {
             ++portalCalls;
-            return SvncWaylandInitAttempt{true, SvncInitFailureKind::None, {}};
+            return SvncWaylandInitAttempt{true, {}};
         },
         err);
-    expect(sel == SvncSelectedWaylandBackend::None && directCalls == 1 && portalCalls == 0,
-           "auto user-rejected direct init does not fall back to portal");
+    expect(sel == SvncSelectedWaylandBackend::Direct && directCalls == 1 && portalCalls == 0,
+           "stopped direct backend stays alive without portal fallback");
 
     // 3. Explicit direct mode: technical failure -> respects user override, no Portal fallback
     directCalls = portalCalls = 0;
@@ -300,11 +317,11 @@ static void testWaylandAutoFallback() {
         [] { return true; },
         [&] {
             ++directCalls;
-            return SvncWaylandInitAttempt{false, SvncInitFailureKind::Technical, "timed out"};
+            return SvncWaylandInitAttempt{false, "timed out"};
         },
         [&] {
             ++portalCalls;
-            return SvncWaylandInitAttempt{true, SvncInitFailureKind::None, {}};
+            return SvncWaylandInitAttempt{true, {}};
         },
         err);
     expect(sel == SvncSelectedWaylandBackend::None && directCalls == 1 && portalCalls == 0,
@@ -317,68 +334,81 @@ static void testWaylandAutoFallback() {
         [] { return true; },
         [&] {
             ++directCalls;
-            return SvncWaylandInitAttempt{true, SvncInitFailureKind::None, {}};
+            return SvncWaylandInitAttempt{true, {}};
         },
         [&] {
             ++portalCalls;
-            return SvncWaylandInitAttempt{true, SvncInitFailureKind::None, {}};
+            return SvncWaylandInitAttempt{true, {}};
         },
         err);
     expect(sel == SvncSelectedWaylandBackend::Portal && directCalls == 0 && portalCalls == 1,
            "explicit portal mode skips direct");
 }
 
+static void testResizeDuringNegotiation() {
+    int argc = 1;
+    char name[] = "wayland-smoke";
+    char *argv[] = {name, nullptr};
+    auto screen = rfbGetScreen(&argc, argv, 16, 12, 8, 3, 4);
+    expect(screen != nullptr, "RFB screen");
+    std::vector<char> pixels(16 * 12 * 4);
+    screen->frameBuffer = pixels.data();
+    int fds[2];
+    expect(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "RFB socketpair");
+    auto cl = rfbNewClient(screen, fds[0]);
+    expect(cl != nullptr, "RFB client");
+    svncResizeFramebuffer(screen, pixels, 20, 16);
+    expect(cl->sock != RFB_INVALID_SOCKET && !cl->newFBSizePending, "resize before ServerInit");
+
+    cl->state = rfbClientRec::RFB_NORMAL;
+    svncResizeFramebuffer(screen, pixels, 24, 20);
+    expect(cl->sock != RFB_INVALID_SOCKET, "keep new client before SetEncodings");
+    const uint8_t negotiate[] = {rfbSetEncodings, 0, 0, 1, 0xff, 0xff, 0xff, 0x21,
+                                 rfbFramebufferUpdateRequest, 0, 0, 0, 0, 0, 0, 20, 0, 16};
+    expect(write(fds[1], negotiate, sizeof(negotiate)) == sizeof(negotiate), "RFB negotiation");
+    rfbProcessClientMessage(cl);
+    rfbProcessClientMessage(cl);
+    expect(cl->sock != RFB_INVALID_SOCKET && cl->useNewFBSize && cl->newFBSizePending,
+           "deliver the pending resize after NewFBSize negotiation");
+    expect(rfbSendFramebufferUpdate(cl, cl->modifiedRegion) && !cl->newFBSizePending,
+           "send resize before pixels");
+    cl->useNewFBSize = FALSE;
+    svncResizeFramebuffer(screen, pixels, 28, 24);
+    expect(cl->sock == RFB_INVALID_SOCKET, "legacy viewer still reconnects on resize");
+    rfbClientConnectionGone(cl);
+    close(fds[1]);
+    rfbScreenCleanup(screen);
+}
+
 static void testPortalLifecyclePolicy() {
-    // 1. User stops sharing while unlocked -> StoppedByUser + stashed token expires after 2s; no auto-resume
     SvncPortalLifecycle lc;
     lc.state = SvncPortalState::Streaming;
-    bool stashToken = false;
-    bool promoteStashed = false;
-    lc.onSessionClosed(false, 1000, stashToken);
-    expect(lc.state == SvncPortalState::StoppedByUser && stashToken, "user stop enters StoppedByUser and stashes token");
-    expect(!lc.expirePendingStopToken(2500), "stashed token does not expire before 2s window");
-    expect(lc.expirePendingStopToken(3000), "stashed token expires after 2s window when no lock signal arrived");
-    expect(!lc.onScreenLockChanged(true, 3500, false, false, promoteStashed) && !promoteStashed,
-           "late lock after stop expiry does not promote StoppedByUser");
-    expect(!lc.onScreenLockChanged(false, 5000, false, false, promoteStashed),
-           "unlock does not resume user-stopped session");
-
-    // 2. GNOME lock race: Session.Closed fires ~313ms BEFORE ScreenSaver.ActiveChanged(true)
-    lc = SvncPortalLifecycle{};
-    lc.state = SvncPortalState::Streaming;
-    lc.onSessionClosed(false, 1000, stashToken);
-    expect(lc.state == SvncPortalState::StoppedByUser && stashToken, "initial close stashes token");
-    expect(!lc.onScreenLockChanged(true, 1350, false, true, promoteStashed) && promoteStashed,
-           "ActiveChanged(true) within correlation window promotes to SuspendedForLock and keeps token");
-    expect(lc.state == SvncPortalState::SuspendedForLock, "promoted state is SuspendedForLock");
+    lc.onSessionClosed();
+    expect(lc.state == SvncPortalState::StoppedByUser, "unlocked stop is final");
+    expect(!lc.onScreenLockChanged(true, true), "immediate lock cannot reclassify a stop");
     expect(!lc.onNewAuthenticatedClient(true), "no auth prompt while screen locked");
-    expect(lc.onScreenLockChanged(false, 4000, true, false, promoteStashed),
-           "unlock triggers single restore when token exists");
-    expect(!lc.onScreenLockChanged(false, 4100, true, false, promoteStashed),
-           "duplicate unlock does not re-trigger");
+    expect(!lc.onScreenLockChanged(false, true), "unlock cannot resume stopped sharing");
+    expect(lc.onNewAuthenticatedClient(false), "explicit reconnect can request authorization");
 
-    // 3. KDE/standard lock: ActiveChanged(true) arrives BEFORE Session.Closed -> immediate SuspendedForLock
-    lc = SvncPortalLifecycle{};
     lc.state = SvncPortalState::Streaming;
-    lc.onScreenLockChanged(true, 1000, true, false, promoteStashed);
-    stashToken = true;
-    lc.onSessionClosed(true, 1100, stashToken);
-    expect(lc.state == SvncPortalState::SuspendedForLock && !stashToken, "lock close preserves token immediately");
-    expect(lc.onScreenLockChanged(false, 3000, true, false, promoteStashed), "unlock restores once");
+    lc.onScreenLockChanged(true, true);
+    lc.onSessionClosed();
+    expect(lc.state == SvncPortalState::SuspendedForLock, "known lock suspends sharing");
+    expect(lc.onScreenLockChanged(false, true), "unlock restores once");
+    expect(!lc.onScreenLockChanged(false, true), "duplicate unlock does not re-trigger");
 
-    // 4. Denied within 2.5s (no waiting client) -> Denied, no client close; next client triggers fresh request
-    lc = SvncPortalLifecycle{};
-    lc.state = SvncPortalState::Starting;
-    bool clearToken = false;
-    lc.onAuthorizationDenied(false, clearToken);
-    expect(lc.state == SvncPortalState::Denied && clearToken && !lc.takeCloseWaitingClients(),
-           "early denial enters Denied without closing non-existent clients");
-    expect(lc.onNewAuthenticatedClient(false), "next client reconnect re-requests authorization");
+    lc.onScreenLockChanged(true, true);
+    lc.onSessionClosed();
+    expect(lc.onNewAuthenticatedClient(false) && !lc.screenLocked, "reconnect checks for missed unlock");
 
-    // 5. Denied after 2.5s timeout (client waiting) -> closes waiting client; reconnect re-requests
-    lc = SvncPortalLifecycle{};
     lc.state = SvncPortalState::Starting;
-    lc.onAuthorizationDenied(true, clearToken);
+    lc.onSessionClosed();
+    expect(lc.state == SvncPortalState::Denied && lc.takeCloseWaitingClients(),
+           "Closed before cancellation response disconnects waiting viewers");
+    expect(lc.onNewAuthenticatedClient(false), "reconnect requests fresh authorization");
+
+    lc.state = SvncPortalState::Starting;
+    lc.onAuthorizationDenied();
     expect(lc.state == SvncPortalState::Denied && lc.takeCloseWaitingClients(),
            "late denial closes waiting clients");
     expect(!lc.takeCloseWaitingClients(), "closeWaitingClients is one-shot");
@@ -442,13 +472,15 @@ int main() {
     testTransforms();
     testSenderAndPointerMapping();
     testCursorBounds();
+    testPipeWireRefresh();
     testPipeWireFrameBoundsAndMapOffset();
     testPendingClipboardState();
     testWaylandOutputMatching();
     testWaylandAutoFallback();
+    testResizeDuringNegotiation();
     testPortalLifecyclePolicy();
     testRestoreTokenStore();
     testNonBlockingWrite();
-    printf("PASS: wayland-smoke (transforms, sender, pointer, cursor bounds 384, pipewire bounds/mapoffset, clipboard state, output matching, auto fallback, portal lifecycle, restore token, non-blocking write)\n");
+    printf("PASS: wayland-smoke (transforms, sender, pointer, cursor bounds 384, pipewire bounds/mapoffset, clipboard state, output matching, auto fallback, RFB resize, portal lifecycle, restore token, non-blocking write)\n");
     return 0;
 }

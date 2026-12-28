@@ -47,15 +47,22 @@ package=$source_dir
 if [[ ! -x $package/bin/jumpvnc-server ]]; then
     package=$(CDPATH= cd -- "$source_dir/../.." && pwd)
 fi
-for file in bin/jumpvnc-server backends/linux/svnc-desktop deployments/jumpvnc.service deployments/linux/start-user-session.sh; do
+programs=(bin/jumpvnc-server backends/linux/svnc-desktop backends/linux/svnc-wayland.so)
+for file in "${programs[@]}" deployments/jumpvnc.service deployments/linux/start-user-session.sh; do
     [[ -f $package/$file ]] || { echo "下载包缺少文件：$file" >&2; exit 1; }
 done
 "$package/bin/jumpvnc-server" -help >/dev/null 2>&1 || { echo '程序无法执行，请下载与当前系统架构匹配的包。' >&2; exit 1; }
 
-# Only install distribution packages when a required shared library is absent.
+# Install the module with its matching executable, but only require its libraries on Wayland.
+runtime_files=("$package/backends/linux/svnc-desktop")
+runtime_packages=(libavcodec61 libavutil59 libswscale8 libjpeg62-turbo zlib1g libx11-6 libxtst6 libxfixes3)
+if [[ $mode != no-start && ( ${XDG_SESSION_TYPE:-} == wayland || -n ${WAYLAND_DISPLAY:-} ) ]]; then
+    runtime_files+=("$package/backends/linux/svnc-wayland.so")
+    runtime_packages+=(libwayland-client0 libxkbcommon0 libpipewire-0.3-0t64 libsystemd0)
+fi
 check_libraries() {
     local result
-    result=$(ldd "$package/backends/linux/svnc-desktop" 2>&1) || return 1
+    result=$(LC_ALL=C ldd "${runtime_files[@]}" 2>&1) || return 1
     [[ $result != *'not found'* ]]
 }
 if ! check_libraries; then
@@ -68,11 +75,11 @@ if ! check_libraries; then
     fi
     if [[ $distro_id != debian || $distro_version != 13* ]]; then
         echo '缺少兼容运行库。当前下载包基于 Debian 13 构建，详见 Linux 安装说明。' >&2
-        ldd "$package/backends/linux/svnc-desktop" >&2 || true
+        ldd "${runtime_files[@]}" >&2 || true
         exit 1
     fi
     sudo apt-get update
-    sudo apt-get install -y libavcodec61 libavutil59 libswscale8 libjpeg62-turbo zlib1g libx11-6 libxtst6 libxfixes3 libwayland-client0 libxkbcommon0 libpipewire-0.3-0t64 libsystemd0
+    sudo apt-get install -y "${runtime_packages[@]}"
     check_libraries || { echo '运行库仍不匹配，安装已停止。' >&2; exit 1; }
 fi
 
@@ -95,7 +102,7 @@ if systemctl --user show-environment >/dev/null 2>&1; then
         systemctl --user disable --now sshvnc.service
     fi
 fi
-for relative in bin/jumpvnc-server backends/linux/svnc-desktop; do
+for relative in "${programs[@]}"; do
     sudo install -m 755 "$package/$relative" "$prefix/$relative.new"
     sudo mv -f -- "$prefix/$relative.new" "$prefix/$relative"
 done

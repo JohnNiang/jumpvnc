@@ -13,6 +13,8 @@
 
 当前官方服务端包基于 Debian 13 构建，提供 amd64 和 arm64。需要 systemd 用户服务，支持 X11 与 Wayland（Hyprland / wlroots 原生协议及 GNOME / KDE Plasma 6 的 Portal + PipeWire；Portal 首次共享需在桌面确认授权）。缺少运行库时，安装脚本会在 Debian 13 上通过 apt 自动安装。其他发行版需要提供兼容的 glibc、FFmpeg 及图形运行库，脚本会在不兼容时停止，避免安装无法运行的程序。
 
+安装包自带 `svnc-wayland.so`，仅在 Wayland 会话中加载。X11 和 `--no-start` 安装会跳过该模块的运行库检查。如果之后切换到 Wayland，请在该桌面重新运行下载包中的 `bash install.sh`，或提前安装模块所需的运行库。Debian 13 对应 `libwayland-client0 libxkbcommon0 libpipewire-0.3-0t64 libsystemd0`。GNOME 和 KDE 还需在用户会话中运行 PipeWire、xdg-desktop-portal 和对应的桌面门户服务。
+
 在防火墙和安全组中按访问来源放行实际的 SVNC 端口（默认 TCP `5922`）。后端 VNC 仅监听回环地址，无需开放 `5900`。
 
 暂时没有已登录的图形会话时，可运行 `bash install.sh --no-start`，安装后等待下次图形桌面登录自动启动。此模式不自行创建桌面；无显示器机器的独立桌面部署见 [Xvfb 说明](../deployments/linux/README.md)。

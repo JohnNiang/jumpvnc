@@ -102,7 +102,17 @@ inline void svncResizeFramebuffer(rfbScreenInfoPtr screen, std::vector<char> &pi
     if (width <= 0 || height <= 0 || (width == screen->width && height == screen->height)) return;
     auto it = rfbGetClientIterator(screen);
     while (auto cl = rfbClientIteratorNext(it)) {
-        if (!cl->useNewFBSize) rfbCloseClient(cl);
+        if (cl->state != rfbClientRec::RFB_NORMAL || cl->useNewFBSize) continue;
+        if (rfbStatGetMessageCountRcvd(cl, rfbFramebufferUpdateRequest)) {
+            rfbCloseClient(cl);
+            continue;
+        }
+        // ServerInit precedes SetEncodings. Wait for the first request to decide.
+        cl->newFBSizePending = TRUE;
+        cl->clientFramebufferUpdateRequestHook = [](rfbClientPtr client, rfbFramebufferUpdateRequestMsg *) {
+            client->clientFramebufferUpdateRequestHook = nullptr;
+            if (!client->useNewFBSize) rfbCloseClient(client);
+        };
     }
     rfbReleaseClientIterator(it);
     std::vector<char> resized(static_cast<size_t>(width) * height * 4);
@@ -227,7 +237,6 @@ public:
     virtual const char *desktopName() const = 0;
     virtual const char *unavailableMessage() const = 0;
     virtual bool isAvailable() const { return true; }
-    virtual bool initRejectedByUser() const { return false; }
     virtual bool init(bool viewOnly, int &width, int &height, std::string &error) = 0;
     virtual void populateInitialFrame(std::vector<char> &pixels) = 0;
     virtual void shutdown() = 0;

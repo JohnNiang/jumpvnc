@@ -19,9 +19,24 @@ done
 test -f "$home/.config/autostart/jumpvnc.desktop"
 test -f "$home/.config/systemd/user/jumpvnc.service"
 test -x /opt/jumpvnc/bin/jumpvnc-session
+backend=/opt/jumpvnc/backends/linux
+cmp "$package/backends/linux/svnc-wayland.so" "$backend/svnc-wayland.so"
+if readelf -d "$backend/svnc-desktop" | grep -E 'NEEDED.*\[lib(wayland-client|xkbcommon|pipewire-0\.3|systemd)\.so'; then
+    echo 'The X11 executable directly depends on Wayland module libraries' >&2
+    exit 1
+fi
+# A nonexistent socket must fail inside the installed module, after resolving its RFB symbols.
+probe=$(mktemp)
+printf 'probe\n' > "$probe"
+chown "$account" "$probe"
+runuser -u "$account" -- env -u WAYLAND_SOCKET WAYLAND_DISPLAY=/dev/null SVNC_WAYLAND_BACKEND=direct \
+    "$backend/svnc-desktop" --listen 127.0.0.1:5900 --password-file "$probe" > /tmp/jumpvnc-wayland-probe 2>&1 || test "$?" = 2
+rm -f "$probe"
+grep -q 'Cannot connect to Wayland display' /tmp/jumpvnc-wayland-probe
 # Upgrades preserve the host identity, connection password and configuration.
 sha256sum "$state/config.yaml" "$state/ssh_host_ed25519_key" "$state/connection-password.txt" > /tmp/jumpvnc-install-before.sha256
 runuser -u "$account" -- bash "$package/install.sh" --no-start > /tmp/jumpvnc-upgrade-output
+cmp "$package/backends/linux/svnc-wayland.so" "$backend/svnc-wayland.so"
 sha256sum -c /tmp/jumpvnc-install-before.sha256
 # Simulate the old state directory and verify migration keeps all credentials.
 install -d -m 755 /var/lib/sshvnc

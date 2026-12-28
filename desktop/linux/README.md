@@ -45,7 +45,11 @@ cp /path/to/client.pub "$state/authorized_keys"
 
 后端密码文件是 1–8 字节可打印 ASCII 明文，可带一个结尾换行；与 TigerVNC 的 `vncpasswd` 文件不同。文件需为普通文件且组/其他用户无权限，后端拒绝符号链接。配置路径相对于 YAML 文件所在目录。SFTP 默认访问运行账户的 HOME，配置、凭据和后端程序须在 HOME 外；旧交换目录中的文件保留在原位置。
 
-以已登录桌面的普通用户运行，继承当前图形会话环境（X11 的 `DISPLAY`/`XAUTHORITY`，或 Wayland 的 `WAYLAND_DISPLAY`/`XDG_SESSION_TYPE`/`XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS`）。可以沿用 [systemd 用户服务](../../deployments/jumpvnc.service)，从桌面终端导入环境后启动。仅监听 `127.0.0.1`，远程客户端仍通过 SSH 隧道接入；文件传输仅走专用 SFTP 目录。LibVNCServer 静态链接；FFmpeg、JPEG/zlib、X11 以及 Wayland/Portal 运行库采用动态链接，目标系统需安装与构建环境匹配的版本。Debian 13 对应 `libavcodec61 libavutil59 libswscale8 libjpeg62-turbo zlib1g libx11-6 libxtst6 libxfixes3 libwayland-client0 libxkbcommon0 libpipewire-0.3-0t64 libsystemd0`。NVENC/VAAPI 另需相应 GPU 驱动及设备访问权限，程序不会修改权限。发布包附带固定版本 LibVNCServer 源码和许可证；离线构建可把该源码解压至 `desktop/linux/libvncserver`，或用 `SVNC_DEPENDENCIES` 指定包含该目录的路径。
+以已登录桌面的普通用户运行，继承当前图形会话环境（X11 的 `DISPLAY`/`XAUTHORITY`，或 Wayland 的 `WAYLAND_DISPLAY`/`XDG_SESSION_TYPE`/`XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS`）。可以沿用 [systemd 用户服务](../../deployments/jumpvnc.service)，从桌面终端导入环境后启动。仅监听 `127.0.0.1`，远程客户端仍通过 SSH 隧道接入，文件传输仅走专用 SFTP 目录。
+
+LibVNCServer 静态链接。Debian 13 的基础运行库为 `libavcodec61 libavutil59 libswscale8 libjpeg62-turbo zlib1g libx11-6 libxtst6 libxfixes3`。只有 Wayland 会话才加载与 `svnc-desktop` 同目录、同版本的 `svnc-wayland.so`。默认模块包含原生和 Portal 两个后端，另需 `libwayland-client0 libxkbcommon0 libpipewire-0.3-0t64 libsystemd0`。仅部署 X11 时可同时关闭两个构建选项，省去模块和相应的开发包。
+
+NVENC/VAAPI 另需相应 GPU 驱动及设备访问权限，程序不会修改权限。发布包附带固定版本 LibVNCServer 源码和许可证。离线构建可把该源码解压至 `desktop/linux/libvncserver`，或用 `SVNC_DEPENDENCIES` 指定包含该目录的路径。
 
 ## 范围和限制
 
@@ -56,6 +60,7 @@ cp /path/to/client.pub "$state/authorized_keys"
 - 根窗口尺寸变化使用 NewFBSize 通知支持的客户端；不支持的客户端需重连。X 连接丢失会使后端退出，由 Agent/进程管理器恢复。
 - 最多约每 33ms 全屏读取一次，64×64 分块比较后只标记变化区域。尚未采用 MIT-SHM/XDamage，也没有建立性能优势结论。
 - **Wayland 支持范围**：已包含两套 Wayland 后端——原生协议后端（Hyprland / wlroots 系，已在 Omarchy 4.6 实机验收）与 `xdg-desktop-portal` + PipeWire 后端（GNOME / KDE Plasma 6，首次共享需在桌面确认授权并自动持久化 `restore_token`，已在 Fedora 45 的 GNOME Shell 51 / Mutter 与 KDE Plasma 6.8 / KWin 实机验收基础画面、光标、输入、剪贴板与 H.264 传输）。自动模式下，若原生 Wayland 后端因技术原因初始化失败会自动回退尝试一次 Portal；若用户主动停止共享或拒绝授权，则停止采集且不会自动恢复。Portal 运行在已登录用户会话中，不支持接管 GDM/SDDM 系统登录页。
+- Portal 仅在关闭共享前已收到锁屏信号且有恢复令牌时，才会在解锁后自动恢复。若桌面先关闭共享再通知锁屏，解锁后请重新连接并授权。原生后端收到停止信号后会保持停用，需手动重启服务。只有能确认原显示器断开并重新接入时才会恢复采集。
 - 尚需在目标发行版和实体桌面继续验收多屏热插拔、不同键盘布局、停止共享、锁屏/解锁及休眠恢复，并在 Debian 13 amd64/arm64 干净环境中验证安装包与 X11/Xvfb 兼容性。Xvfb 验收不等同于这些场景的实机验收。
 
 后端使用 Linux parent-death signal 跟随 Agent 退出，也支持 SIGINT/SIGTERM。托管后端退出会导致 Agent 退出，避免保留失效的桌面入口。
@@ -65,7 +70,8 @@ cp /path/to/client.pub "$state/authorized_keys"
 隔离环境安装 `ffmpeg xvfb xterm xdotool xauth xclip tigervnc-tools tigervnc-viewer openssh-client iproute2 xfonts-base`。以非 root 用户运行，确保测试端口 5922、5900、15900 空闲：
 
 ```sh
-cmake --build /tmp/svnc-linux-build --target h264-smoke
+cmake --build /tmp/svnc-linux-build --target h264-smoke wayland-smoke
+/tmp/svnc-linux-build/wayland-smoke
 /tmp/svnc-linux-build/h264-smoke software
 /tmp/svnc-linux-build/h264-smoke auto
 go test -c -o /tmp/svnc-rfb.test ./tests/integration

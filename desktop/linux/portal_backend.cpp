@@ -118,10 +118,8 @@ public:
 
     bool isAvailable() const override {
         std::lock_guard<std::mutex> lock(frameMutex_);
-        if (lifecycle_.state != SvncPortalState::Streaming || pwError_.load() || !hasStagedFrame_) {
-            return false;
-        }
-        return pwStreaming_.load() || pwIdlePaused_.load() || isResumingFromIdle();
+        return lifecycle_.state == SvncPortalState::Streaming && framePublished_ &&
+               pwStreaming_.load() && !pwError_.load();
     }
 
     bool init(bool viewOnly, int &width, int &height, std::string &error) override {
@@ -188,7 +186,7 @@ public:
             if (lifecycle_.state == SvncPortalState::Failed || lifecycle_.state == SvncPortalState::Denied) break;
             if (lifecycle_.state == SvncPortalState::Streaming) {
                 std::lock_guard<std::mutex> lock(frameMutex_);
-                if (hasStagedFrame_ && stagedWidth_ > 0 && stagedHeight_ > 0) {
+                if (stagedDirty_) {
                     width = stagedWidth_;
                     height = stagedHeight_;
                     return true;
@@ -220,21 +218,9 @@ public:
         return true;
     }
 
-    void populateInitialFrame(std::vector<char> &pixels) override {
-        std::lock_guard<std::mutex> lock(frameMutex_);
-        if (!hasStagedFrame_ || stagedWidth_ <= 0 || stagedHeight_ <= 0) return;
-        const size_t expected = static_cast<size_t>(stagedWidth_) * stagedHeight_ * 4;
-        if (pixels.size() != expected || stagedPixels_.size() != expected) return;
-        memcpy(pixels.data(), stagedPixels_.data(), expected);
-        stagedDirty_ = false;
-        stagedDamages_.clear();
-    }
+    void populateInitialFrame(std::vector<char> &) override {}
 
     void shutdown() override {
-        if (!stashedLockRestoreToken_.empty()) {
-            stashedLockRestoreToken_.clear();
-            svncRemoveRestoreToken(tokenPath_);
-        }
         stopPipeWire();
         invalidatePendingClipboard();
         outboundClipboardText_.clear();
@@ -254,21 +240,14 @@ public:
     bool processEvents(rfbScreenInfoPtr screen, std::vector<char> &pixels) override {
         if (!bus_) return false;
         if (!pumpDBusNonBlocking()) return false;
-        if (lifecycle_.expirePendingStopToken(svncMonotonicMillis())) {
-            if (!stashedLockRestoreToken_.empty()) {
-                stashedLockRestoreToken_.clear();
-                svncRemoveRestoreToken(tokenPath_);
-            }
-        }
         pollClipboardRead();
         svncBroadcastClipboardIfReady(screen, pendingClipboard_.text, pendingClipboard_.dirty);
-        const bool clientsPresent = hasClients_.load() && screen && screen->clientHead != nullptr;
-        if (clientsPresent) {
-            applyStagedFrame(screen, pixels);
-            applyStagedCursor(screen);
-        } else if (lifecycle_.state == SvncPortalState::Streaming && hasInitialFrame_.load() &&
-                   !pwIdlePaused_.load() && pwStream_) {
+        if (!hasClients_.load() && lifecycle_.state == SvncPortalState::Streaming &&
+            hasInitialFrame_.load() && !pwIdlePaused_ && pwStream_) {
             setPipeWireActive(false);
+            // Publish geometry before ServerInit, never pixels captured while idle.
+            std::lock_guard<std::mutex> lock(frameMutex_);
+            svncResizeFramebuffer(screen, pixels, stagedWidth_, stagedHeight_);
         }
         return true;
     }
@@ -279,16 +258,13 @@ public:
         if (!pumpDBusNonBlocking()) return false;
         if (lifecycle_.state == SvncPortalState::Streaming && pwError_.exchange(false)) {
             stopPipeWire();
-            invalidatePendingClipboard();
-            outboundClipboardText_.clear();
             clearPortalSlots();
             closePortalSession();
-            const bool locked = lifecycle_.screenLocked || queryScreenLocked();
-            if (locked) {
-                bool stashToken = false;
-                lifecycle_.onSessionClosed(true, svncMonotonicMillis(), stashToken);
+            if (lifecycle_.screenLocked) {
+                lifecycle_.onSessionClosed();
                 fprintf(stderr, "portal.locked: PipeWire stream interrupted while screen locked; waiting for unlock\n");
             } else {
+                clearRestoreToken();
                 lifecycle_.onTechnicalFailure(false, false);
                 fprintf(stderr, "portal.error: PipeWire stream failed; waiting for next client connection\n");
             }
@@ -297,11 +273,10 @@ public:
         if (lifecycle_.state != SvncPortalState::Streaming) {
             return false;
         }
-        if (pwIdlePaused_.load() && hasClients_.load() && pwStream_) {
+        if (pwIdlePaused_ && hasClients_.load() && pwStream_) {
             setPipeWireActive(true);
         }
-        applyStagedFrame(screen, pixels);
-        return isAvailable();
+        return applyStagedFrame(screen, pixels);
     }
 
     void pollCursor(rfbScreenInfoPtr screen) override {
@@ -310,29 +285,24 @@ public:
     }
 
     void onAuthenticatedClientsChanged(unsigned count, bool newClientAuthenticated) override {
-        const bool nowHasClients = (count > 0);
-        const bool hadClients = hasClients_.exchange(nowHasClients);
-
-        if (!nowHasClients) {
+        if (!count) {
+            hasClients_.store(false);
             if (lifecycle_.state == SvncPortalState::Streaming && hasInitialFrame_.load() && pwStream_) {
                 setPipeWireActive(false);
             }
+            discardFrames();
             return;
         }
 
-        if (!hadClients && lifecycle_.state == SvncPortalState::Streaming && pwStream_) {
-            markNeedFullRefresh();
-            setPipeWireActive(true);
+        if (!hasClients_.load()) {
+            discardFrames();
+            hasClients_.store(true);
+            if (pwIdlePaused_) setPipeWireActive(true);
         }
 
         if (newClientAuthenticated && !svncPortalIsPending(lifecycle_.state) &&
             lifecycle_.state != SvncPortalState::Streaming) {
-            const bool locked = lifecycle_.screenLocked || queryScreenLocked();
-            if (lifecycle_.onNewAuthenticatedClient(locked)) {
-                if (!stashedLockRestoreToken_.empty()) {
-                    stashedLockRestoreToken_.clear();
-                    svncRemoveRestoreToken(tokenPath_);
-                }
+            if (lifecycle_.onNewAuthenticatedClient(queryScreenLocked())) {
                 fprintf(stderr, "portal.reconnect: requesting desktop sharing authorization for new client\n");
                 if (!beginPortalSession()) {
                     failPortal("Failed to initiate xdg-desktop-portal session.");
@@ -490,16 +460,19 @@ private:
                !sessionHandle_.empty() && pipewireNodeId_ != 0;
     }
 
-    bool isResumingFromIdle() const {
-        const uint64_t deadline = pwResumeDeadlineMs_.load();
-        return deadline != 0 && svncMonotonicMillis() < deadline;
+    void discardFrames() {
+        std::lock_guard<std::mutex> lock(frameMutex_);
+        framePublished_ = false;
+        stagedDirty_ = false;
+        stagedFullDamage_ = false;
+        stagedDamages_.clear();
+        stagedCursor_ = {};
+        needFullRefresh_ = true;
     }
 
     void markNeedFullRefresh() {
-        needFullRefreshOnResume_.store(true);
         std::lock_guard<std::mutex> lock(frameMutex_);
-        stagedFullDamage_ = true;
-        stagedDamages_.clear();
+        needFullRefresh_ = true;
     }
 
     void setPipeWireActive(bool active) {
@@ -507,21 +480,14 @@ private:
         pw_thread_loop_lock(pwLoop_);
         int rc = pw_stream_set_active(pwStream_, active);
         pw_thread_loop_unlock(pwLoop_);
-        if (rc >= 0) {
-            pwIdlePaused_.store(!active);
-            if (active) {
-                pwResumeDeadlineMs_.store(svncMonotonicMillis() + 2000);
-            } else {
-                pwResumeDeadlineMs_.store(0);
-            }
-        }
+        if (rc >= 0) pwIdlePaused_ = !active;
     }
 
     void subscribeScreenSaverSignals() {
         if (!bus_) return;
-        sd_bus_match_signal(bus_, &screenSaverSlot_, nullptr, nullptr,
+        sd_bus_match_signal(bus_, &screenSaverSlot_, kScreenSaverBus, nullptr,
                             kScreenSaverIface, "ActiveChanged", onScreenSaverActiveChanged, this);
-        sd_bus_match_signal(bus_, &gnomeScreenSaverSlot_, nullptr, nullptr,
+        sd_bus_match_signal(bus_, &gnomeScreenSaverSlot_, kGnomeScreenSaverBus, nullptr,
                             kGnomeScreenSaverIface, "ActiveChanged", onScreenSaverActiveChanged, this);
     }
 
@@ -536,7 +502,7 @@ private:
         }
     }
 
-    bool queryScreenSaverService(const char *dest, const char *path, const char *iface) {
+    bool queryScreenSaverService(const char *dest, const char *path, const char *iface, bool &answered) {
         if (!bus_) return false;
         sd_bus_message *m = nullptr;
         if (sd_bus_message_new_method_call(bus_, &m, dest, path, iface, "GetActive") < 0) return false;
@@ -550,16 +516,17 @@ private:
             return false;
         }
         int active = 0;
-        bool ok = sd_bus_message_read(reply, "b", &active) >= 0 && active != 0;
+        if (sd_bus_message_read(reply, "b", &active) > 0) answered = true;
         sd_bus_message_unref(reply);
-        return ok;
+        return active != 0;
     }
 
     bool queryScreenLocked() {
-        if (queryScreenSaverService(kScreenSaverBus, "/org/freedesktop/ScreenSaver", kScreenSaverIface)) return true;
-        if (queryScreenSaverService(kScreenSaverBus, "/ScreenSaver", kScreenSaverIface)) return true;
-        if (queryScreenSaverService(kGnomeScreenSaverBus, "/org/gnome/ScreenSaver", kGnomeScreenSaverIface)) return true;
-        return false;
+        bool answered = false;
+        if (queryScreenSaverService(kScreenSaverBus, "/org/freedesktop/ScreenSaver", kScreenSaverIface, answered)) return true;
+        if (queryScreenSaverService(kScreenSaverBus, "/ScreenSaver", kScreenSaverIface, answered)) return true;
+        if (queryScreenSaverService(kGnomeScreenSaverBus, "/org/gnome/ScreenSaver", kGnomeScreenSaverIface, answered)) return true;
+        return !answered && lifecycle_.screenLocked;
     }
 
     static int onScreenSaverActiveChanged(sd_bus_message *m, void *userdata, sd_bus_error *) {
@@ -567,16 +534,7 @@ private:
         int active = 0;
         if (sd_bus_message_read(m, "b", &active) < 0) return 0;
         const bool locked = (active != 0);
-        bool promoteStashed = false;
-        const bool shouldRestore = self->lifecycle_.onScreenLockChanged(
-            locked, svncMonotonicMillis(), !self->restoreToken_.empty(),
-            !self->stashedLockRestoreToken_.empty(), promoteStashed);
-        if (promoteStashed) {
-            self->restoreToken_ = std::move(self->stashedLockRestoreToken_);
-            self->stashedLockRestoreToken_.clear();
-            fprintf(stderr, "portal.locked: correlated recent session close with screen lock; preserving token\n");
-        }
-        if (shouldRestore) {
+        if (self->lifecycle_.onScreenLockChanged(locked, !self->restoreToken_.empty())) {
             fprintf(stderr, "portal.unlock: desktop unlocked; restoring sharing session with saved token\n");
             if (!self->beginPortalSession()) {
                 self->failPortal("Failed to restore xdg-desktop-portal session after unlock");
@@ -943,7 +901,6 @@ private:
     }
 
     void clearRestoreToken() {
-        stashedLockRestoreToken_.clear();
         if (!restoreToken_.empty()) {
             restoreToken_.clear();
             svncRemoveRestoreToken(tokenPath_);
@@ -957,9 +914,7 @@ private:
         stopPipeWire();
         clearPortalSlots();
         closePortalSession();
-        bool clearToken = false;
-        lifecycle_.onAuthorizationDenied(hasClients_.load(), clearToken);
-        if (clearToken) clearRestoreToken();
+        lifecycle_.onAuthorizationDenied();
     }
 
     void failPortal(const std::string &reason) {
@@ -1198,25 +1153,10 @@ private:
         self->stopPipeWire();
         self->clearPortalSlots();
         self->sessionHandle_.clear();
-        self->pendingSessionToken_.clear();
-        self->clipboardEnabled_ = false;
-        self->invalidatePendingClipboard();
-        self->outboundClipboardText_.clear();
-        self->pipewireNodeId_ = 0;
-        self->streamLogicalW_ = 0;
-        self->streamLogicalH_ = 0;
-        self->grantedDevices_ = 0;
-        self->keyOwners_.clear();
-        memset(self->buttonOwners_, 0, sizeof(self->buttonOwners_));
-
-        const bool locked = self->lifecycle_.screenLocked || self->queryScreenLocked();
-        bool stashToken = false;
-        self->lifecycle_.onSessionClosed(locked, svncMonotonicMillis(), stashToken);
-        if (stashToken) {
-            if (!self->restoreToken_.empty()) {
-                self->stashedLockRestoreToken_ = std::move(self->restoreToken_);
-                self->restoreToken_.clear();
-            }
+        self->closePortalSession();
+        self->lifecycle_.onSessionClosed();
+        if (!self->lifecycle_.screenLocked) {
+            self->clearRestoreToken();
             fprintf(stderr,
                     "portal.stopped: desktop sharing session closed; stopped capture until explicit reconnect\n");
         } else {
@@ -1610,10 +1550,7 @@ private:
 
     void stopPipeWire() {
         pwStreaming_.store(false);
-        pwIdlePaused_.store(false);
-        pwResumeDeadlineMs_.store(0);
-        hasInitialFrame_.store(false);
-        needFullRefreshOnResume_.store(false);
+        pwIdlePaused_ = false;
         if (pwLoop_) {
             pw_thread_loop_stop(pwLoop_);
         }
@@ -1633,11 +1570,8 @@ private:
             pw_thread_loop_destroy(pwLoop_);
             pwLoop_ = nullptr;
         }
-        std::lock_guard<std::mutex> lock(frameMutex_);
-        hasStagedFrame_ = false;
-        stagedDirty_ = false;
-        stagedFullDamage_ = false;
-        stagedDamages_.clear();
+        hasInitialFrame_.store(false);
+        discardFrames();
     }
 
     static void onPwCoreError(void *data, uint32_t id, int seq, int res, const char *message) {
@@ -1653,9 +1587,9 @@ private:
         auto *self = static_cast<PortalBackend *>(data);
         if (state == PW_STREAM_STATE_STREAMING) {
             self->pwStreaming_.store(true);
-            self->pwResumeDeadlineMs_.store(0);
         } else {
             self->pwStreaming_.store(false);
+            self->discardFrames();
             if (state == PW_STREAM_STATE_ERROR) {
                 fprintf(stderr, "pipewire.stream_error: %s\n", error ? error : "unknown");
                 self->pwError_.store(true);
@@ -1759,22 +1693,26 @@ private:
         // When no RFB clients are connected (after the initial frame established geometry),
         // skip pixel processing and mark a full refresh for the next client reconnect.
         if (!self->hasClients_.load() && self->hasInitialFrame_.load()) {
-            self->needFullRefreshOnResume_.store(true);
+            self->markNeedFullRefresh();
             pw_stream_queue_buffer(self->pwStream_, latest);
             return;
         }
 
         spa_buffer *buf = latest->buffer;
-        if (buf && buf->n_datas > 0) {
-            const bool forceFull = (dropped > 0) || self->needFullRefreshOnResume_.exchange(false);
-            self->handlePipeWireBuffer(buf, forceFull);
+        if (buf && buf->n_datas > 0 && buf->datas) {
+            self->handlePipeWireBuffer(buf, dropped > 0);
+        } else {
+            self->markNeedFullRefresh();
         }
         pw_stream_queue_buffer(self->pwStream_, latest);
     }
 
     void handlePipeWireBuffer(spa_buffer *buf, bool droppedIntermediate) {
         const auto &info = pwVideoInfo_;
-        if (!info.size.width || !info.size.height) return;
+        if (!info.size.width || !info.size.height) {
+            markNeedFullRefresh();
+            return;
+        }
         const int bufW = static_cast<int>(info.size.width);
         const int bufH = static_cast<int>(info.size.height);
 
@@ -1849,7 +1787,7 @@ private:
         void *mapped = nullptr;
         size_t mappedSize = 0;
         int32_t stride = d.chunk ? d.chunk->stride : 0;
-        if (stride <= 0) stride = bufW * 4;
+        if (stride == 0) stride = bufW * 4;
 
         if (!invalidPixelFrame && !cursorOnlyBuffer) {
             SvncPipeWireFrameBounds bounds{};
@@ -1893,7 +1831,7 @@ private:
         }
 
         std::vector<Rect> damages;
-        if (!droppedIntermediate) {
+        if (srcBase && !droppedIntermediate) {
             if (auto *dmgMeta = spa_buffer_find_meta(buf, SPA_META_VideoDamage)) {
                 spa_meta_region *r = nullptr;
                 spa_meta_for_each(r, dmgMeta) {
@@ -1927,11 +1865,8 @@ private:
                     stagedCursor_.pixels = std::move(cur.pixels);
                 }
             }
-            if (invalidPixelFrame) {
-                // Skipped invalid/corrupted pixel data: force a full refresh once the next valid frame arrives.
-                stagedFullDamage_ = true;
-                stagedDamages_.clear();
-            }
+            const bool forceFull = svncTakePipeWireRefresh(
+                needFullRefresh_, invalidPixelFrame || droppedIntermediate, srcBase != nullptr);
             if (srcBase) {
                 const bool resized = (stagedWidth_ != w || stagedHeight_ != h);
                 const size_t totalBytes = static_cast<size_t>(w) * h * 4;
@@ -1945,7 +1880,7 @@ private:
                 const bool swapRB = isPortalPixelSwapRB(info.format);
                 const uint8_t *cropBase = srcBase + static_cast<size_t>(cropY) * stride +
                                           static_cast<size_t>(cropX) * 4;
-                if (resized || !hasStagedFrame_ || droppedIntermediate || damages.empty() || stagedFullDamage_) {
+                if (resized || !framePublished_ || forceFull || damages.empty() || stagedFullDamage_) {
                     for (int y = 0; y < h; ++y) {
                         svncCopyRowToBGRX(stagedPixels_.data() + static_cast<size_t>(y) * w * 4,
                                           cropBase + static_cast<size_t>(y) * stride, w, swapRB);
@@ -1968,7 +1903,6 @@ private:
                         stagedDamages_.push_back(Rect{x1, y1, x2 - x1, y2 - y1});
                     }
                 }
-                hasStagedFrame_ = true;
                 stagedDirty_ = true;
                 hasInitialFrame_.store(true);
             }
@@ -1977,9 +1911,10 @@ private:
         if (mapped) munmap(mapped, mappedSize);
     }
 
-    void applyStagedFrame(rfbScreenInfoPtr screen, std::vector<char> &pixels) {
+    bool applyStagedFrame(rfbScreenInfoPtr screen, std::vector<char> &pixels) {
         std::lock_guard<std::mutex> lock(frameMutex_);
-        if (!stagedDirty_ || !hasStagedFrame_ || stagedWidth_ <= 0 || stagedHeight_ <= 0) return;
+        if (!pwStreaming_.load() || pwError_.load()) return false;
+        if (!stagedDirty_) return framePublished_;
         const int w = stagedWidth_;
         const int h = stagedHeight_;
         const bool resized = (w != screen->width || h != screen->height);
@@ -1987,7 +1922,7 @@ private:
             svncResizeFramebuffer(screen, pixels, w, h);
         }
         const size_t totalBytes = static_cast<size_t>(w) * h * 4;
-        if (pixels.size() != totalBytes || stagedPixels_.size() != totalBytes) return;
+        if (pixels.size() != totalBytes || stagedPixels_.size() != totalBytes) return false;
 
         if (resized) {
             memcpy(pixels.data(), stagedPixels_.data(), totalBytes);
@@ -2000,9 +1935,11 @@ private:
                                       r.x, r.y, r.x + r.w, r.y + r.h);
             }
         }
+        framePublished_ = true;
         stagedDirty_ = false;
         stagedFullDamage_ = false;
         stagedDamages_.clear();
+        return true;
     }
 
     void applyStagedCursor(rfbScreenInfoPtr screen) {
@@ -2033,7 +1970,6 @@ private:
     std::string stateDir_;
     std::string tokenPath_;
     std::string restoreToken_;
-    std::string stashedLockRestoreToken_;
     bool viewOnly_ = false;
     bool pwInitialized_ = false;
 
@@ -2076,15 +2012,14 @@ private:
     spa_video_info_raw pwVideoInfo_{};
     std::atomic<bool> pwStreaming_{false};
     std::atomic<bool> pwError_{false};
-    std::atomic<bool> pwIdlePaused_{false};
-    std::atomic<uint64_t> pwResumeDeadlineMs_{0};
+    bool pwIdlePaused_ = false;
     std::atomic<bool> hasClients_{false};
     std::atomic<bool> hasInitialFrame_{false};
-    std::atomic<bool> needFullRefreshOnResume_{false};
 
     // Shared PipeWire -> RFB staging state
+    bool framePublished_ = false;
     mutable std::mutex frameMutex_;
-    bool hasStagedFrame_ = false;
+    bool needFullRefresh_ = false;
     bool stagedDirty_ = false;
     bool stagedFullDamage_ = false;
     int stagedWidth_ = 0;

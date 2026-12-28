@@ -4,6 +4,10 @@
 set -euo pipefail
 umask 077
 
+# DISPLAY alone does not override a Wayland session inherited from the host.
+unset WAYLAND_DISPLAY WAYLAND_SOCKET
+export XDG_SESSION_TYPE=x11
+
 agent=$(realpath "${1:?pass the Linux jumpvnc-server binary}")
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 tmp=$(mktemp -d)
@@ -66,6 +70,9 @@ DISPLAY=$desktop "$agent" -config "$tmp/config.yaml" >"$tmp/agent.log" 2>&1 &
 agent_pid=$!
 pids+=("$agent_pid")
 until_ready grep -qs '"msg":"ssh.ready"' "$tmp/agent.log"
+if [[ -n ${SVNC_TEST_LIBVNC_BACKEND:-} ]]; then
+    until_ready grep -qs 'READY backend=libvncserver .* display=x11 ' "$tmp/agent.log"
+fi
 [[ $(ss -H -ltn 'sport = :5900' | awk '{print $4}') == '127.0.0.1:5900' ]]
 
 # Verify direct loopback RFB requires VNC authentication even without SSH.

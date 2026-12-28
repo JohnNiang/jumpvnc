@@ -58,7 +58,7 @@ Linux supports X11 and Wayland (native protocols on Hyprland/wlroots and xdg-des
 | Viewer | Windows | amd64. Requires Microsoft Edge WebView2 Runtime. |
 | Viewer | Linux | amd64 / arm64. Requires GTK 3 and WebKitGTK. |
 | Server | Windows | x64, Windows 10 or later. Shares the physical console desktop. |
-| Server | Linux | amd64 / arm64. Requires systemd user services and an X11 session. |
+| Server | Linux | amd64 / arm64. Requires systemd user services and an X11 or Wayland session. |
 
 ## Quick start
 
@@ -100,7 +100,7 @@ The Viewer shares the current console. Upgrading unregisters the old JumpVNC Cre
 
 #### Linux: run the installer script
 
-Download the tar.gz for your architecture, then extract and install it from a terminal in a signed-in X11 desktop session (amd64 shown):
+Download the tar.gz for your architecture, then extract and install it from a terminal in a signed-in X11 or Wayland desktop session (amd64 shown):
 
 ```bash
 tar -xzf jumpvnc-server-linux-amd64.tar.gz
@@ -110,7 +110,7 @@ bash install.sh
 
 The script requests sudo when needed, installs runtime libraries and configures autostart at desktop login. It lists the server addresses, port, username and path to the connection password file. As the desktop user who ran the installer, open `connection-password.txt` at the printed path and copy the entire line. Run `bash /opt/jumpvnc/install.sh --info` to see the connection details and file path again.
 
-If no graphical session is available, run `bash install.sh --no-start`. The service starts at the next X11 login. Before connecting, run the following command on the server as the desktop user to see the SSH host fingerprint.
+If no graphical session is available, run `bash install.sh --no-start`. The service starts at the next desktop login. Before connecting, run the following command on the server as the desktop user to see the SSH host fingerprint.
 
 ```bash
 ssh-keygen -E sha256 -lf "/var/lib/jumpvnc/$(id -un)/ssh_host_ed25519_key.pub"

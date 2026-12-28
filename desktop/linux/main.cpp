@@ -2,7 +2,7 @@
 // Linux desktop adapter (X11 and Wayland). SSH, authorization, audit and file transfer belong to the Go Agent.
 #include "backend.h"
 #include "h264_bridge.h"
-#include "wayland_helpers.h"
+#include "wayland_module.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <climits>
@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <memory>
 #include <string>
@@ -154,84 +155,30 @@ static bool initDesktopBackend(bool isWayland, const std::string &stateDir,
         return true;
     }
 
-    const char *overrideMode = getenv("SVNC_WAYLAND_BACKEND");
-    bool unknownMode = false;
-    SvncWaylandBackendMode mode = svncParseWaylandBackendMode(overrideMode, &unknownMode);
-    if (unknownMode) {
-        fprintf(stderr, "wayland.backend: ignoring unknown SVNC_WAYLAND_BACKEND=%s\n", overrideMode);
-    }
-
-#ifdef SVNC_HAVE_WAYLAND
-    constexpr bool haveDirect = true;
-#else
-    constexpr bool haveDirect = false;
-#endif
-#ifdef SVNC_HAVE_PORTAL
-    constexpr bool havePortal = true;
-#else
-    constexpr bool havePortal = false;
-#endif
-
-    auto supportsDirect = []() -> bool {
-#ifdef SVNC_HAVE_WAYLAND
-        return waylandSupportsDirectCapture(viewOnly);
-#else
+#ifdef SVNC_HAVE_WAYLAND_MODULE
+    char executable[PATH_MAX];
+    if (!realpath("/proc/self/exe", executable)) {
+        error = "Cannot locate the desktop executable for Wayland.";
         return false;
-#endif
-    };
-
-    auto tryDirect = [&]() -> SvncWaylandInitAttempt {
-        SvncWaylandInitAttempt attempt{};
-#ifdef SVNC_HAVE_WAYLAND
-        auto candidate = createWaylandBackend();
-        int w = 0, h = 0;
-        if (candidate->init(viewOnly, w, h, attempt.error)) {
-            width = w;
-            height = h;
-            displayKind = "wayland";
-            backend = std::move(candidate);
-            attempt.ok = true;
-            return attempt;
-        }
-        attempt.failure = candidate->initRejectedByUser()
-                              ? SvncInitFailureKind::UserRejected
-                              : SvncInitFailureKind::Technical;
-        if (mode == SvncWaylandBackendMode::Auto && havePortal &&
-            attempt.failure == SvncInitFailureKind::Technical) {
-            fprintf(stderr, "wayland.fallback: native Wayland init failed (%s); trying Portal backend\n",
-                    attempt.error.c_str());
-        }
+    }
+    // Keep the module loaded for the lifetime of the backend and its callbacks.
+    const std::string path = parentDir(executable) + "/svnc-wayland.so";
+    void *module = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!module) {
+        error = dlerror();
+        return false;
+    }
+    auto init = reinterpret_cast<decltype(&svncInitWayland)>(dlsym(module, "svncInitWayland"));
+    if (!init) {
+        error = dlerror();
+        return false;
+    }
+    backend.reset(init(viewOnly, stateDir, width, height, displayKind, error));
+    return backend != nullptr;
 #else
-        attempt.failure = SvncInitFailureKind::Technical;
-        attempt.error = "Native Wayland support is not enabled in this build.";
+    error = "This build does not include Wayland support.";
+    return false;
 #endif
-        return attempt;
-    };
-
-    auto tryPortal = [&]() -> SvncWaylandInitAttempt {
-        SvncWaylandInitAttempt attempt{};
-#ifdef SVNC_HAVE_PORTAL
-        auto candidate = createPortalBackend(stateDir);
-        int w = 0, h = 0;
-        if (candidate->init(viewOnly, w, h, attempt.error)) {
-            width = w;
-            height = h;
-            displayKind = "wayland-portal";
-            backend = std::move(candidate);
-            attempt.ok = true;
-            return attempt;
-        }
-        attempt.failure = SvncInitFailureKind::Technical;
-#else
-        attempt.failure = SvncInitFailureKind::Technical;
-        attempt.error = "Portal/PipeWire support is not enabled in this build.";
-#endif
-        return attempt;
-    };
-
-    SvncSelectedWaylandBackend selected = svncSelectAndInitWaylandBackend(
-        mode, haveDirect, havePortal, supportsDirect, tryDirect, tryPortal, error);
-    return selected != SvncSelectedWaylandBackend::None && backend != nullptr;
 }
 
 int main(int argc, char **argv) {
@@ -330,7 +277,11 @@ int main(int argc, char **argv) {
 
     auto markUnavailableAndBlank = [&]() {
         auto cit = rfbGetClientIterator(screen);
-        while (auto cl = rfbClientIteratorNext(cit)) releaseKeys(cl);
+        while (auto cl = rfbClientIteratorNext(cit)) {
+            releaseKeys(cl);
+            // ExtendedClipboard requests can otherwise retrieve the last notification after a stop.
+            cl->extClipboardDataSize = 0;
+        }
         rfbReleaseClientIterator(cit);
         std::fill(pixels.begin(), pixels.end(), 0);
         rfbMarkRectAsModified(screen, 0, 0, screen->width, screen->height);
@@ -360,7 +311,7 @@ int main(int argc, char **argv) {
         }
         uint64_t now = svncMonotonicMillis();
         unsigned readyClients = 0;
-        bool newAuthenticated = false;
+        unsigned newAuthenticated = 0;
         auto it = rfbGetClientIterator(screen);
         while (auto cl = rfbClientIteratorNext(it)) {
             if (cl->sock == RFB_INVALID_SOCKET) continue;
@@ -370,16 +321,25 @@ int main(int argc, char **argv) {
                 ++readyClients;
                 if (!state->authenticated) {
                     state->authenticated = true;
-                    newAuthenticated = true;
+                    ++newAuthenticated;
                 }
             } else if (now - state->created > 10000) {
                 rfbCloseClient(cl);
             }
         }
         rfbReleaseClientIterator(it);
+        // The last viewer can leave in the same iteration another finishes authentication.
+        if (activeAuthenticatedClients && readyClients == newAuthenticated) {
+            activeAuthenticatedClients = 0;
+            backend->onAuthenticatedClientsChanged(0, false);
+            if (!backend->isAvailable()) {
+                std::fill(pixels.begin(), pixels.end(), 0);
+                captureReady = desktopAvailable = false;
+            }
+        }
         if (readyClients != activeAuthenticatedClients || newAuthenticated) {
             activeAuthenticatedClients = readyClients;
-            backend->onAuthenticatedClientsChanged(readyClients, newAuthenticated);
+            backend->onAuthenticatedClientsChanged(readyClients, newAuthenticated != 0);
         }
         if (activeAuthenticatedClients > 0 && now >= nextCapture) {
             nextCapture = now + (captureReady ? 33 : 250);

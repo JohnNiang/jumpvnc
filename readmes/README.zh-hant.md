@@ -56,7 +56,7 @@ Linux 支援 X11 與 Wayland（Hyprland/wlroots 原生協定以及 GNOME/KDE Pla
 | 用戶端 | Windows | amd64，需要 Microsoft Edge WebView2 Runtime。 |
 | 用戶端 | Linux | amd64 / arm64，需要 GTK 3 和 WebKitGTK。 |
 | 伺服器 | Windows | x64，Windows 10 或更新版本，共用實體主控台桌面。 |
-| 伺服器 | Linux | amd64 / arm64，需要 systemd 使用者服務和 X11 工作階段。 |
+| 伺服器 | Linux | amd64 / arm64，需要 systemd 使用者服務和 X11 或 Wayland 工作階段。 |
 
 ## 快速開始
 
@@ -98,7 +98,7 @@ Viewer 共用目前的主控台。升級安裝時會取消註冊舊版 JumpVNC �
 
 #### Linux：執行安裝指令碼
 
-下載對應架構的 tar.gz，在已登入的 X11 桌面終端機解壓縮並安裝（以下以 amd64 為例）：
+下載對應架構的 tar.gz，在已登入的 X11 或 Wayland 桌面終端機解壓縮並安裝（以下以 amd64 為例）：
 
 ```bash
 tar -xzf jumpvnc-server-linux-amd64.tar.gz
@@ -108,7 +108,7 @@ bash install.sh
 
 指令碼會視需要請求 sudo 權限、安裝執行階段程式庫，並設定桌面登入時自動啟動。安裝完成後會列出位址、連接埠、使用者名稱和連線密碼檔案路徑。以安裝時的桌面使用者開啟 `connection-password.txt`，複製完整的一行密碼。執行 `bash /opt/jumpvnc/install.sh --info` 可再次查看連線參數和檔案路徑。
 
-首次連線前，在受控端[查看 SSH 主機指紋](../docs/linux-install.md#查看连接信息)。暫時沒有圖形工作階段時，可執行 `bash install.sh --no-start`，服務會在下次登入 X11 桌面時啟動。
+首次連線前，在受控端[查看 SSH 主機指紋](../docs/linux-install.md#查看连接信息)。暫時沒有圖形工作階段時，可執行 `bash install.sh --no-start`，服務會在下次登入桌面時啟動。
 
 目前下載套件基於 Debian 13 建置，支援 amd64 / arm64。其他發行版需要提供相容的 glibc、FFmpeg 及 X11 執行階段程式庫。服務管理與設定見 [Linux 安裝說明](../docs/linux-install.md)，無螢幕部署見 [Xvfb 說明](../deployments/linux/README.md)。
 
