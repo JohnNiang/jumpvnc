@@ -335,21 +335,20 @@ public:
         auto &state = *static_cast<ClientInput *>(cl->clientData);
         const uint32_t ts = static_cast<uint32_t>(svncMonotonicMillis());
         bool modsChanged = false;
-        for (auto entry : state.keys) {
-            xkb_keycode_t kc = static_cast<xkb_keycode_t>(entry.second);
-            if (keyOwners_[kc] && --keyOwners_[kc] == 0) {
+        while (!state.keys.empty()) {
+            auto held = state.keys.begin();
+            const auto [sym, kc] = *held;
+            if (keyOwners_.release(state.keys, held)) {
                 if (virtualKeyboard_ && kc >= 8) {
                     zwp_virtual_keyboard_v1_key(virtualKeyboard_, ts, kc - 8, WL_KEYBOARD_KEY_STATE_RELEASED);
                 }
-                if (xkbState_ && isModifierKeysym(entry.first)) {
+                if (xkbState_ && isModifierKeysym(sym)) {
                     xkb_state_update_key(xkbState_, kc, XKB_KEY_UP);
                     modsChanged = true;
                 }
-                keyOwners_.erase(kc);
             }
         }
         if (modsChanged) sendModifiers();
-        state.keys.clear();
 
         bool pointerChanged = false;
         for (unsigned b = 0; b < 3; ++b) {
@@ -371,9 +370,8 @@ public:
             !cl->clientData || !virtualKeyboard_ || !xkbState_) return;
         auto &state = *static_cast<ClientInput *>(cl->clientData);
         const uint32_t ts = static_cast<uint32_t>(svncMonotonicMillis());
-        auto held = state.keys.find(sym);
-
         if (!down) {
+            auto held = state.keys.find(sym);
             // If Shift was released before the letter key, the release keysym may differ
             // in case/level from the press keysym (e.g. 'A' down, Shift up, 'a' up).
             // Match by physical keycode as a fallback so keys never get stuck repeating.
@@ -391,8 +389,7 @@ public:
             if (held != state.keys.end()) {
                 rfbKeySym pressedSym = held->first;
                 xkb_keycode_t kc = static_cast<xkb_keycode_t>(held->second);
-                state.keys.erase(held);
-                if (keyOwners_[kc] && --keyOwners_[kc] == 0) {
+                if (keyOwners_.release(state.keys, held)) {
                     if (kc >= 8) {
                         zwp_virtual_keyboard_v1_key(virtualKeyboard_, ts, kc - 8, WL_KEYBOARD_KEY_STATE_RELEASED);
                     }
@@ -400,34 +397,14 @@ public:
                         xkb_state_update_key(xkbState_, kc, XKB_KEY_UP);
                         sendModifiers();
                     }
-                    keyOwners_.erase(kc);
                 }
             }
         } else {
-            KeyMapping mapping{};
-            if (held != state.keys.end()) {
-                mapping.keycode = static_cast<xkb_keycode_t>(held->second);
-                auto it = keysymMap_.find(sym);
-                if (it != keysymMap_.end()) mapping.level = it->second.level;
-            } else {
-                auto it = keysymMap_.find(sym);
-                if (it == keysymMap_.end() || it->second.keycode < 8) return;
-                mapping = it->second;
-                // Avoid double-counting if this client already holds the same physical keycode under another level.
-                bool alreadyHeldKeycode = false;
-                for (const auto &entry : state.keys) {
-                    if (entry.second == mapping.keycode) {
-                        alreadyHeldKeycode = true;
-                        break;
-                    }
-                }
-                if (!alreadyHeldKeycode) {
-                    state.keys[sym] = mapping.keycode;
-                    ++keyOwners_[mapping.keycode];
-                }
-            }
-
+            auto it = keysymMap_.find(sym);
+            if (it == keysymMap_.end() || it->second.keycode < 8) return;
+            const auto &mapping = it->second;
             const bool isMod = isModifierKeysym(sym);
+            if (!keyOwners_.press(state.keys, sym, mapping.keycode, isMod)) return;
             const bool shiftActive =
                 xkb_state_mod_name_is_active(xkbState_, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
             const bool needTempShift = !isMod && mapping.level == 1 && !shiftActive && shiftLeftKeycode_ >= 8;
@@ -458,44 +435,40 @@ public:
 
     void sendPointer(int mask, int x, int y, rfbClientPtr cl, bool available) override {
         if (!available || captureState_ != CaptureState::Active || viewOnly_ || cl->viewOnly ||
-            !cl->clientData || !virtualPointer_ ||
-            x < 0 || y < 0 || x >= cl->screen->width || y >= cl->screen->height) {
+            !cl->clientData || !virtualPointer_) {
             return;
         }
         auto &state = *static_cast<ClientInput *>(cl->clientData);
+        const auto update = state.updatePointer(mask, x, y, cl->screen, buttonOwners_);
+        if (!update.move && !update.released) return;
         const uint32_t ts = static_cast<uint32_t>(svncMonotonicMillis());
-        zwlr_virtual_pointer_v1_motion_absolute(
-            virtualPointer_, ts,
-            static_cast<uint32_t>(x), static_cast<uint32_t>(y),
-            static_cast<uint32_t>(cl->screen->width), static_cast<uint32_t>(cl->screen->height));
+        if (update.move) {
+            zwlr_virtual_pointer_v1_motion_absolute(
+                virtualPointer_, ts,
+                static_cast<uint32_t>(x), static_cast<uint32_t>(y),
+                static_cast<uint32_t>(cl->screen->width), static_cast<uint32_t>(cl->screen->height));
+        }
 
         // Regular mouse buttons (left, middle, right)
         for (unsigned b = 0; b < 3; ++b) {
-            if ((static_cast<unsigned>(mask) ^ state.buttons) & (1u << b)) {
-                bool down = (mask & (1u << b)) != 0;
-                bool emit = down ? buttonOwners_[b]++ == 0 : (buttonOwners_[b] && --buttonOwners_[b] == 0);
-                if (emit) {
-                    zwlr_virtual_pointer_v1_button(
-                        virtualPointer_, ts, buttonCode(b),
-                        down ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
-                }
+            if ((update.pressed | update.released) & (1u << b)) {
+                zwlr_virtual_pointer_v1_button(
+                    virtualPointer_, ts, buttonCode(b),
+                    (update.pressed & (1u << b)) ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
             }
         }
         // Scroll wheel buttons (bits 3..6: up, down, left, right)
         for (unsigned b = 3; b < 7; ++b) {
-            bool down = (mask & (1u << b)) != 0;
-            bool wasDown = (state.buttons & (1u << b)) != 0;
-            if (down && !wasDown) {
+            if (update.pressed & (1u << b)) {
                 uint32_t axis = (b <= 4) ? WL_POINTER_AXIS_VERTICAL_SCROLL : WL_POINTER_AXIS_HORIZONTAL_SCROLL;
                 int32_t step = (b == 3 || b == 5) ? -1 : 1;
                 zwlr_virtual_pointer_v1_axis_source(virtualPointer_, WL_POINTER_AXIS_SOURCE_WHEEL);
                 zwlr_virtual_pointer_v1_axis_discrete(virtualPointer_, ts, axis, wl_fixed_from_int(step * 15), step);
             }
         }
-        state.buttons = static_cast<unsigned>(mask) & 127u;
         zwlr_virtual_pointer_v1_frame(virtualPointer_);
         wl_display_flush(display_);
-        rfbDefaultPtrAddEvent(mask, x, y, cl);
+        if (update.move) rfbDefaultPtrAddEvent(mask, x, y, cl);
     }
 
     void setClipboardText(const std::string &utf8Text) override {
@@ -679,7 +652,7 @@ private:
             xkbContext_ = nullptr;
         }
         keysymMap_.clear();
-        keyOwners_.clear();
+        keyOwners_ = {};
         memset(buttonOwners_, 0, sizeof(buttonOwners_));
     }
 
@@ -1565,7 +1538,7 @@ private:
     xkb_state *xkbState_ = nullptr;
     xkb_keycode_t shiftLeftKeycode_ = 0;
     std::map<xkb_keysym_t, KeyMapping> keysymMap_;
-    std::map<xkb_keycode_t, unsigned> keyOwners_;
+    SvncWaylandKeyOwners keyOwners_;
     unsigned buttonOwners_[3]{};
 
     // Clipboard state

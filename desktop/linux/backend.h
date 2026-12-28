@@ -264,6 +264,27 @@ struct ClientInput {
     unsigned buttons = 0;
     uint64_t created = svncMonotonicMillis();
     bool authenticated = false;
+
+    struct PointerUpdate {
+        bool move;
+        unsigned pressed, released;
+    };
+
+    template<size_t N>
+    PointerUpdate updatePointer(int mask, int x, int y, rfbScreenInfoPtr screen, unsigned (&owners)[N]) {
+        const bool move = x >= 0 && y >= 0 && x < screen->width && y < screen->height;
+        // A release can still carry coordinates from before a resize. Ignore new presses there.
+        const unsigned next = static_cast<unsigned>(mask) & (move ? 127u : buttons);
+        PointerUpdate update{move, next & ~buttons, buttons & ~next};
+        buttons = next;
+        // X11 tracks all seven buttons. Wayland handles wheel presses as discrete events.
+        for (unsigned b = 0; b < N; ++b) {
+            const unsigned bit = 1u << b;
+            if ((update.pressed & bit) && owners[b]++ != 0) update.pressed &= ~bit;
+            if ((update.released & bit) && (!owners[b] || --owners[b] != 0)) update.released &= ~bit;
+        }
+        return update;
+    }
 };
 
 class DesktopBackend {

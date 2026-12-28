@@ -328,20 +328,18 @@ public:
     }
 
     void sendPointer(int mask, int x, int y, rfbClientPtr cl, bool available) override {
-        if (!available || viewOnly_ || cl->viewOnly || !cl->clientData || x < 0 || y < 0 ||
-            x >= cl->screen->width || y >= cl->screen->height) return;
+        if (!available || viewOnly_ || cl->viewOnly || !cl->clientData) return;
         auto &state = *static_cast<ClientInput *>(cl->clientData);
-        XTestFakeMotionEvent(display_, DefaultScreen(display_), x, y, CurrentTime);
+        const auto update = state.updatePointer(mask, x, y, cl->screen, buttonOwners_);
+        if (!update.move && !update.released) return;
+        if (update.move) XTestFakeMotionEvent(display_, DefaultScreen(display_), x, y, CurrentTime);
         for (unsigned b = 0; b < 7; ++b) {
-            if ((static_cast<unsigned>(mask) ^ state.buttons) & (1u << b)) {
-                bool down = mask & (1u << b);
-                bool emit = down ? buttonOwners_[b]++ == 0 : buttonOwners_[b] && --buttonOwners_[b] == 0;
-                if (emit) XTestFakeButtonEvent(display_, b + 1, down, CurrentTime);
+            if ((update.pressed | update.released) & (1u << b)) {
+                XTestFakeButtonEvent(display_, b + 1, (update.pressed & (1u << b)) != 0, CurrentTime);
             }
         }
-        state.buttons = static_cast<unsigned>(mask) & 127u;
         XFlush(display_);
-        rfbDefaultPtrAddEvent(mask, x, y, cl);
+        if (update.move) rfbDefaultPtrAddEvent(mask, x, y, cl);
     }
 
     void setClipboardText(const std::string &utf8Text) override {

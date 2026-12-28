@@ -118,7 +118,7 @@ public:
 
     bool isAvailable() const override {
         std::lock_guard<std::mutex> lock(frameMutex_);
-        return lifecycle_.state == SvncPortalState::Streaming && framePublished_ &&
+        return lifecycle_.state == SvncPortalState::Streaming && frameState_.published &&
                pwStreaming_.load() && !pwError_.load();
     }
 
@@ -366,35 +366,33 @@ public:
 
     void sendPointer(int mask, int x, int y, rfbClientPtr cl, bool available) override {
         if (!available || viewOnly_ || cl->viewOnly || !cl->clientData || !canInjectInput() ||
-            !(grantedDevices_ & kDevicePointer) || x < 0 || y < 0 ||
-            x >= cl->screen->width || y >= cl->screen->height) {
+            !(grantedDevices_ & kDevicePointer)) {
             return;
         }
         auto &state = *static_cast<ClientInput *>(cl->clientData);
-        double lx = 0.0, ly = 0.0;
-        svncMapLogicalPointer(x, y, cl->screen->width, cl->screen->height,
-                              streamLogicalW_, streamLogicalH_, lx, ly);
-        sendPortalMotionAbsolute(lx, ly);
+        const auto update = state.updatePointer(mask, x, y, cl->screen, buttonOwners_);
+        if (!update.move && !update.released) return;
+        if (update.move) {
+            double lx = 0.0, ly = 0.0;
+            svncMapLogicalPointer(x, y, cl->screen->width, cl->screen->height,
+                                  streamLogicalW_, streamLogicalH_, lx, ly);
+            sendPortalMotionAbsolute(lx, ly);
+        }
 
         for (unsigned b = 0; b < 3; ++b) {
-            if ((static_cast<unsigned>(mask) ^ state.buttons) & (1u << b)) {
-                bool down = (mask & (1u << b)) != 0;
-                bool emit = down ? buttonOwners_[b]++ == 0 : (buttonOwners_[b] && --buttonOwners_[b] == 0);
-                if (emit) sendPortalButton(buttonCode(b), down ? 1u : 0u);
+            if ((update.pressed | update.released) & (1u << b)) {
+                sendPortalButton(buttonCode(b), (update.pressed & (1u << b)) ? 1u : 0u);
             }
         }
         for (unsigned b = 3; b < 7; ++b) {
-            bool down = (mask & (1u << b)) != 0;
-            bool wasDown = (state.buttons & (1u << b)) != 0;
-            if (down && !wasDown) {
+            if (update.pressed & (1u << b)) {
                 uint32_t axis = (b <= 4) ? 0u : 1u;
                 int32_t step = (b == 3 || b == 5) ? -1 : 1;
                 sendPortalAxisDiscrete(axis, step);
             }
         }
-        state.buttons = static_cast<unsigned>(mask) & 127u;
         sd_bus_flush(bus_);
-        rfbDefaultPtrAddEvent(mask, x, y, cl);
+        if (update.move) rfbDefaultPtrAddEvent(mask, x, y, cl);
     }
 
     void setClipboardText(const std::string &utf8Text) override {
@@ -459,7 +457,11 @@ private:
 
     void discardFrames() {
         std::lock_guard<std::mutex> lock(frameMutex_);
-        framePublished_ = false;
+        discardFramesLocked();
+    }
+
+    void discardFramesLocked() {
+        frameState_.published = false;
         stagedDirty_ = false;
         stagedFullDamage_ = false;
         stagedDamages_.clear();
@@ -1567,8 +1569,7 @@ private:
             pw_thread_loop_destroy(pwLoop_);
             pwLoop_ = nullptr;
         }
-        hasInitialFrame_.store(false);
-        discardFrames();
+        setVideoFormat({}, false);
     }
 
     static void onPwCoreError(void *data, uint32_t id, int seq, int res, const char *message) {
@@ -1594,17 +1595,30 @@ private:
         }
     }
 
+    bool setVideoFormat(const spa_video_info_raw &info, bool supported) {
+        std::lock_guard<std::mutex> lock(frameMutex_);
+        if (frameState_.updateConstraints(info.size.width, info.size.height, info.format, supported)) {
+            hasInitialFrame_.store(false);
+            discardFramesLocked();
+        }
+        return frameState_.configured();
+    }
+
     static void onPwParamChanged(void *data, uint32_t id, const spa_pod *param) {
+        if (id != SPA_PARAM_Format) return;
         auto *self = static_cast<PortalBackend *>(data);
-        if (!param || id != SPA_PARAM_Format) return;
         spa_video_info_raw info{};
-        if (spa_format_video_raw_parse(param, &info) < 0) return;
-        if (!isSupportedPortalFormat(info.format) || !info.size.width || !info.size.height ||
-            info.size.width > kSvncMaxDimension || info.size.height > kSvncMaxDimension ||
-            static_cast<size_t>(info.size.width) * info.size.height > kSvncMaxPixels) {
+        const bool supported = param && spa_format_video_raw_parse(param, &info) >= 0 &&
+                               isSupportedPortalFormat(info.format);
+        if (!self->setVideoFormat(info, supported)) {
+            // A null Format is a withdrawal during renegotiation, not a stream failure.
+            if (param) {
+                fprintf(stderr, "pipewire.stream_error: unsupported video format %u (%ux%u)\n",
+                        info.format, info.size.width, info.size.height);
+                self->pwError_.store(true);
+            }
             return;
         }
-        self->pwVideoInfo_ = info;
 
         // Advertise CPU-readable buffers (MemPtr/MemFd) and crop/damage/cursor metadata.
         uint8_t podBuf[2048];
@@ -1669,49 +1683,33 @@ private:
             params[nParams++] = static_cast<const spa_pod *>(spa_pod_builder_pop(&b, &curFrame));
         }
 
-        if (b.state.offset <= sizeof(podBuf)) {
-            pw_stream_update_params(self->pwStream_, params, nParams);
+        if (b.state.offset > sizeof(podBuf) || pw_stream_update_params(self->pwStream_, params, nParams) < 0) {
+            self->setVideoFormat({}, false);
+            self->pwError_.store(true);
         }
     }
 
     static void onPwProcess(void *data) {
         auto *self = static_cast<PortalBackend *>(data);
-        pw_buffer *latest = nullptr;
-        unsigned dropped = 0;
-        while (pw_buffer *b = pw_stream_dequeue_buffer(self->pwStream_)) {
-            if (latest) {
-                pw_stream_queue_buffer(self->pwStream_, latest);
-                ++dropped;
-            }
-            latest = b;
-        }
-        if (!latest) return;
-
-        // When no RFB clients are connected (after the initial frame established geometry),
-        // skip pixel processing and mark a full refresh for the next client reconnect.
-        if (!self->hasClients_.load() && self->hasInitialFrame_.load()) {
-            self->markNeedFullRefresh();
-            pw_stream_queue_buffer(self->pwStream_, latest);
-            return;
-        }
-
-        spa_buffer *buf = latest->buffer;
-        if (buf && buf->n_datas > 0 && buf->datas) {
-            self->handlePipeWireBuffer(buf, dropped > 0);
-        } else {
-            self->markNeedFullRefresh();
-        }
-        pw_stream_queue_buffer(self->pwStream_, latest);
+        svncProcessPipeWireBatch(
+            [self] { return pw_stream_dequeue_buffer(self->pwStream_); },
+            [self](pw_buffer *buffer) {
+                auto *buf = buffer->buffer;
+                if ((!self->hasClients_.load() && self->hasInitialFrame_.load()) ||
+                    !buf || !buf->n_datas || !buf->datas) {
+                    self->markNeedFullRefresh();
+                } else {
+                    self->handlePipeWireBuffer(buf);
+                }
+                pw_stream_queue_buffer(self->pwStream_, buffer);
+            });
     }
 
-    void handlePipeWireBuffer(spa_buffer *buf, bool droppedIntermediate) {
-        const auto &info = pwVideoInfo_;
-        if (!info.size.width || !info.size.height) {
-            markNeedFullRefresh();
-            return;
-        }
-        const int bufW = static_cast<int>(info.size.width);
-        const int bufH = static_cast<int>(info.size.height);
+    void handlePipeWireBuffer(spa_buffer *buf) {
+        // Only the PipeWire loop changes the negotiated format while the stream is alive.
+        if (!frameState_.configured()) return;
+        const int bufW = static_cast<int>(frameState_.width);
+        const int bufH = static_cast<int>(frameState_.height);
 
         // Extract optional cursor metadata with strict bounds checks (even on cursor-only buffers).
         CursorSnapshot cur{};
@@ -1828,7 +1826,7 @@ private:
         }
 
         std::vector<Rect> damages;
-        if (srcBase && !droppedIntermediate) {
+        if (srcBase) {
             if (auto *dmgMeta = spa_buffer_find_meta(buf, SPA_META_VideoDamage)) {
                 spa_meta_region *r = nullptr;
                 spa_meta_for_each(r, dmgMeta) {
@@ -1862,8 +1860,7 @@ private:
                     stagedCursor_.pixels = std::move(cur.pixels);
                 }
             }
-            const bool forceFull = svncTakePipeWireRefresh(
-                needFullRefresh_, invalidPixelFrame || droppedIntermediate, srcBase != nullptr);
+            const bool forceFull = svncTakePipeWireRefresh(needFullRefresh_, invalidPixelFrame, srcBase != nullptr);
             if (srcBase) {
                 const bool resized = (stagedWidth_ != w || stagedHeight_ != h);
                 const size_t totalBytes = static_cast<size_t>(w) * h * 4;
@@ -1874,10 +1871,10 @@ private:
                     stagedDamages_.clear();
                     stagedFullDamage_ = true;
                 }
-                const bool swapRB = isPortalPixelSwapRB(info.format);
+                const bool swapRB = isPortalPixelSwapRB(frameState_.format);
                 const uint8_t *cropBase = srcBase + static_cast<size_t>(cropY) * stride +
                                           static_cast<size_t>(cropX) * 4;
-                if (resized || !framePublished_ || forceFull || damages.empty() || stagedFullDamage_) {
+                if (resized || !frameState_.published || forceFull || damages.empty() || stagedFullDamage_) {
                     for (int y = 0; y < h; ++y) {
                         svncCopyRowToBGRX(stagedPixels_.data() + static_cast<size_t>(y) * w * 4,
                                           cropBase + static_cast<size_t>(y) * stride, w, swapRB);
@@ -1911,7 +1908,7 @@ private:
     bool applyStagedFrame(rfbScreenInfoPtr screen, std::vector<char> &pixels) {
         std::lock_guard<std::mutex> lock(frameMutex_);
         if (!pwStreaming_.load() || pwError_.load()) return false;
-        if (!stagedDirty_) return framePublished_;
+        if (!stagedDirty_) return frameState_.published;
         const int w = stagedWidth_;
         const int h = stagedHeight_;
         const bool resized = (w != screen->width || h != screen->height);
@@ -1932,7 +1929,7 @@ private:
                                       r.x, r.y, r.x + r.w, r.y + r.h);
             }
         }
-        framePublished_ = true;
+        frameState_.published = true;
         stagedDirty_ = false;
         stagedFullDamage_ = false;
         stagedDamages_.clear();
@@ -2005,7 +2002,6 @@ private:
     spa_hook pwCoreListener_{};
     pw_stream *pwStream_ = nullptr;
     spa_hook pwStreamListener_{};
-    spa_video_info_raw pwVideoInfo_{};
     std::atomic<bool> pwStreaming_{false};
     std::atomic<bool> pwError_{false};
     bool pwIdlePaused_ = false;
@@ -2013,7 +2009,7 @@ private:
     std::atomic<bool> hasInitialFrame_{false};
 
     // Shared PipeWire -> RFB staging state
-    bool framePublished_ = false;
+    SvncWaylandFrameState frameState_;
     mutable std::mutex frameMutex_;
     bool needFullRefresh_ = false;
     bool stagedDirty_ = false;

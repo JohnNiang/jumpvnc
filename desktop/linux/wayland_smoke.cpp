@@ -89,6 +89,30 @@ static void testTransforms() {
            static_cast<uint8_t>(swapped[2]) == 1, "swapRB normal");
 }
 
+static void testWaylandKeyOwners() {
+    SvncWaylandKeyOwners owners;
+    ClientInput first, second;
+    constexpr uint32_t ctrl = 0xffe3, ctrlCode = 37, aCode = 38;
+    expect(owners.press(first.keys, ctrl, ctrlCode, true), "first Ctrl press reaches XKB");
+    expect(!owners.press(first.keys, ctrl, ctrlCode, true), "suppress repeated Ctrl press");
+    expect(!owners.press(second.keys, ctrl, ctrlCode, true) && second.keys.size() == 1,
+           "second viewer owns Ctrl without another XKB press");
+    expect(!owners.release(first.keys, first.keys.begin()) && first.keys.empty(),
+           "first viewer releasing Ctrl keeps it pressed");
+    expect(owners.release(second.keys, second.keys.begin()) && owners.counts.empty(),
+           "last viewer releases Ctrl once");
+
+    expect(owners.press(first.keys, ctrl, ctrlCode, true), "Ctrl works again after release");
+    expect(owners.press(first.keys, 'a', aCode, false) && owners.press(first.keys, 'a', aCode, false) &&
+           owners.press(first.keys, 'A', aCode, false) && first.keys.size() == 2,
+           "ordinary repeats and changed Shift level share one physical key");
+    unsigned releases = 0;
+    while (!first.keys.empty()) {
+        if (owners.release(first.keys, first.keys.begin())) ++releases;
+    }
+    expect(releases == 2 && owners.counts.empty(), "disconnect releases each held physical key once");
+}
+
 static void testSenderAndPointerMapping() {
     expect(svncSanitizeDBusSender(":1.42") == "1_42", "sanitize sender :1.42");
     expect(svncSanitizeDBusSender(":1.100.2") == "1_100_2", "sanitize sender multi-dot");
@@ -103,6 +127,39 @@ static void testSenderAndPointerMapping() {
 
     svncMapLogicalPointer(-10, 99999, 100, 100, 50, 50, lx, ly);
     expect(lx >= 0.0 && lx < 50.0 && ly > 49.0 && ly < 50.0, "clamped logical mapping");
+}
+
+static void testPointerResize() {
+    rfbScreenInfo screen{};
+    screen.width = 1920;
+    screen.height = 1080;
+    ClientInput first, second;
+    unsigned owners[3]{};
+    constexpr unsigned left = 1, right = 4, wheel = 8;
+    auto update = first.updatePointer(left | right, 1800, 900, &screen, owners);
+    expect(update.move && update.pressed == (left | right), "start drag inside old screen");
+    update = second.updatePointer(left, 1800, 900, &screen, owners);
+    expect(!update.pressed && owners[0] == 2, "second viewer shares the held button");
+
+    screen.width = 1280;
+    screen.height = 720;
+    update = first.updatePointer(right | wheel, 1800, 900, &screen, owners);
+    expect(!update.move && !update.pressed && !update.released && first.buttons == right && owners[0] == 1,
+           "outside screen only drop this viewer's left button without scrolling");
+    update = second.updatePointer(right | wheel, 1280, 0, &screen, owners);
+    expect(!update.move && !update.pressed && update.released == left && !second.buttons && !owners[0],
+           "last viewer releases left without pressing right or scrolling");
+    update = first.updatePointer(0, 0, 720, &screen, owners);
+    expect(!update.move && update.released == right && !owners[2], "release remaining drag beyond bottom edge");
+    update = first.updatePointer(wheel, 1279, 719, &screen, owners);
+    expect(update.move && update.pressed == wheel, "next valid wheel press still works");
+
+    unsigned x11Owners[7]{};
+    ClientInput x11;
+    x11.updatePointer(left | wheel, 0, 0, &screen, x11Owners);
+    update = x11.updatePointer(right, -1, 0, &screen, x11Owners);
+    expect(!update.move && !update.pressed && update.released == (left | wheel) &&
+           !x11Owners[0] && !x11Owners[3], "release X11 mouse and wheel buttons without a new click");
 }
 
 static void testCursorBounds() {
@@ -157,6 +214,31 @@ static void testCursorEncoding(rfbClientPtr cl) {
            screen->cursor->width == 256 && screen->cursor->height == 24 &&
            screen->cursor->xhot == 127 && screen->cursor->yhot == 10,
            "leave fitting cursors unchanged");
+}
+
+static void testPipeWireBatch() {
+    struct Buffer {
+        int pixels, cursor;
+    };
+    Buffer image{1, 0}, motion{0, 2}, next{3, 0};
+    Buffer *buffers[] = {&image, &motion, &next};
+    unsigned read = 0, queued = 2, returned = 0;
+    int pixels = 0, cursor = 0;
+    auto drain = [&] {
+        svncProcessPipeWireBatch(
+            [&] { return read < queued ? buffers[read++] : nullptr; },
+            [&](Buffer *b) {
+                expect(b == buffers[returned++], "consume each PipeWire buffer once in order");
+                if (b->pixels) pixels = b->pixels;
+                if (b->cursor) cursor = b->cursor;
+                queued = 3; // Another image becomes available when we return the first buffer.
+            });
+    };
+    drain();
+    expect(returned == 2 && pixels == 1 && cursor == 2, "cursor-only tail retains the only desktop image");
+    drain();
+    drain();
+    expect(returned == 3 && pixels == 3 && cursor == 2, "next batch advances pixels without losing the cursor");
 }
 
 static void testPipeWireRefresh() {
@@ -301,6 +383,18 @@ static void testWaylandFrameState() {
            "oversized Wayland dimension rejected");
     expect(state.updateConstraints(16384, 16384, 1, true) && !state.configured(),
            "oversized Wayland pixel count rejected");
+
+    state.updateConstraints(1920, 1080, 1, true);
+    state.published = true;
+    expect(state.updateConstraints(11520, 6480, 1, true) && !state.configured() && !state.published,
+           "oversized PipeWire renegotiation must retire the previous geometry");
+    expect(state.updateConstraints(8192, 8192, 1, true) && state.configured() && !state.published,
+           "PipeWire accepts the pixel limit but still requires fresh pixels");
+    state.published = true;
+    expect(state.updateConstraints(0, 0, 0, false) && !state.configured() && !state.published,
+           "withdrawing the PipeWire format invalidates the frame");
+    expect(state.updateConstraints(8192, 8192, 1, true) && state.configured() && !state.published,
+           "renegotiating the same format after withdrawal requires a fresh frame");
 }
 
 static void testWaylandOutputMatching() {
@@ -568,8 +662,11 @@ static void testNonBlockingWrite() {
 
 int main() {
     testTransforms();
+    testWaylandKeyOwners();
     testSenderAndPointerMapping();
+    testPointerResize();
     testCursorBounds();
+    testPipeWireBatch();
     testPipeWireRefresh();
     testPipeWireFrameBoundsAndMapOffset();
     testPendingClipboardState();
@@ -580,6 +677,6 @@ int main() {
     testPortalLifecyclePolicy();
     testRestoreTokenStore();
     testNonBlockingWrite();
-    printf("PASS: wayland-smoke (transforms, sender, pointer, cursor bounds 384, pipewire bounds/mapoffset, clipboard state, output matching, auto fallback, RFB resize, portal lifecycle, restore token, non-blocking write)\n");
+    printf("PASS: wayland-smoke (transforms, sender, key owners, pointer resize, cursor bounds 384, PipeWire batch/format/bounds, clipboard state, output matching, auto fallback, RFB resize, portal lifecycle, restore token, non-blocking write)\n");
     return 0;
 }

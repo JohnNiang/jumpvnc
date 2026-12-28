@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <map>
 #include <poll.h>
 #include <set>
 #include <string>
@@ -148,6 +149,29 @@ inline std::string svncSanitizeDBusSender(const char *uniqueName) {
     return out;
 }
 
+struct SvncWaylandKeyOwners {
+    using HeldKeys = std::map<uint32_t, uint32_t>; // Per viewer: keysym to physical keycode.
+    std::map<uint32_t, unsigned> counts;
+
+    // XKB counts every modifier press, so emit only the first one across all viewers.
+    // Ordinary keys may repeat, including under a different Shift level.
+    bool press(HeldKeys &keys, uint32_t sym, uint32_t code, bool modifier) {
+        for (const auto &entry : keys) {
+            if (entry.second == code) return !modifier;
+        }
+        keys.emplace(sym, code);
+        return ++counts[code] == 1 || !modifier;
+    }
+
+    bool release(HeldKeys &keys, HeldKeys::iterator held) {
+        auto owner = counts.find(held->second);
+        keys.erase(held);
+        if (owner == counts.end() || --owner->second) return false;
+        counts.erase(owner);
+        return true;
+    }
+};
+
 inline void svncMapLogicalPointer(int x, int y, int fbW, int fbH, int32_t logicalW, int32_t logicalH,
                                   double &outX, double &outY) {
     if (fbW <= 0 || fbH <= 0) {
@@ -174,6 +198,18 @@ inline bool svncValidateCursorMetaBounds(size_t metaSize, size_t cursorStructSiz
     const size_t neededPixels = static_cast<size_t>(stride) * static_cast<size_t>(height);
     if (neededPixels > availFromBitmap - pixelOffset) return false;
     return true;
+}
+
+// A cursor-only update can follow the last desktop image. Drain a finite batch
+// before returning any buffers, then stage its pixel and cursor changes in order.
+template <typename Dequeue, typename Consume>
+inline void svncProcessPipeWireBatch(Dequeue dequeue, Consume consume) {
+    auto *first = dequeue();
+    if (!first) return;
+    std::vector<decltype(first)> rest;
+    while (auto *buffer = dequeue()) rest.push_back(buffer);
+    consume(first);
+    for (auto *buffer : rest) consume(buffer);
 }
 
 // Only a new pixel buffer can repair skipped changes, even if an older staged frame is displayed.
