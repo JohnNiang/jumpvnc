@@ -29,7 +29,7 @@ struct X11Clipboard {
     Window window = 0;
     Atom selection = 0, utf8 = 0, targets = 0, property = 0;
     int fixesEvent = 0;
-    bool pending = false, dirty = false, triedLatin = false;
+    bool pending = false, dirty = false, triedLatin = false, invalidated = false;
     uint64_t deadline = 0;
     std::string text;
 
@@ -58,6 +58,7 @@ struct X11Clipboard {
     }
 
     void fetch(bool latin = false) {
+        invalidated = true;
         dirty = false;
         Window owner = XGetSelectionOwner(display, selection);
         if (owner == None || owner == window) {
@@ -73,6 +74,7 @@ struct X11Clipboard {
     }
 
     void setText(const std::string &utf8Text) {
+        invalidated = true;
         text = utf8Text;
         pending = false;
         dirty = false; // Do not echo a viewer's own clipboard back to it.
@@ -135,7 +137,7 @@ struct X11Clipboard {
 
     void poll(rfbScreenInfoPtr screen) {
         if (pending && svncMonotonicMillis() > deadline) pending = false;
-        svncBroadcastClipboardIfReady(screen, text, dirty);
+        svncSyncClipboard(screen, text, dirty, invalidated);
     }
 };
 
@@ -167,8 +169,6 @@ public:
         }
         return true;
     }
-
-    void populateInitialFrame(std::vector<char> &) override {}
 
     void shutdown() override {
         clipboard_.destroy();
@@ -361,7 +361,6 @@ private:
 
     Display *display_ = nullptr;
     Window root_ = 0;
-    bool viewOnly_ = false;
     X11Clipboard clipboard_;
     std::map<KeyCode, unsigned> keyOwners_;
     unsigned buttonOwners_[7]{};

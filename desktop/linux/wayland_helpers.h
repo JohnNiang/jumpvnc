@@ -247,11 +247,13 @@ inline bool svncComputeMemFdMapWindow(uint32_t mapOffset, uint32_t maxSize, size
 struct SvncPendingClipboard {
     std::string text;
     bool dirty = false;
+    bool invalidated = false;
     uint64_t generation = 0;
 
     uint64_t invalidate() {
         text.clear();
         dirty = false;
+        invalidated = true;
         return ++generation;
     }
 
@@ -267,6 +269,26 @@ struct SvncPendingClipboard {
     }
 };
 
+// After a constraint change the RFB framebuffer remains unavailable until
+// a matching frame has been copied.
+struct SvncWaylandFrameState {
+    uint32_t width = 0, height = 0, format = 0;
+    bool published = false;
+
+    bool configured() const { return width != 0; }
+
+    bool updateConstraints(uint32_t w, uint32_t h, uint32_t fmt, bool supported) {
+        if (!supported || !w || !h || w > kSvncMaxDimension || h > kSvncMaxDimension ||
+            static_cast<size_t>(w) * h > kSvncMaxPixels) {
+            *this = {};
+            return true;
+        }
+        if (width == w && height == h && format == fmt) return false;
+        *this = {w, h, fmt, false};
+        return true;
+    }
+};
+
 struct SvncWaylandOutputIdentity {
     std::string name;        // wl_output.name (v4), e.g. "DP-1"
     std::string description; // wl_output.description (v4)
@@ -274,7 +296,9 @@ struct SvncWaylandOutputIdentity {
     std::string model;       // wl_output.geometry model
 
     bool hasReliableIdentity() const {
-        return !name.empty() || !description.empty() || (!make.empty() && !model.empty());
+        // Only wl_output.name distinguishes connectors with identical monitors.
+        // Make/model can look unique after both displays have been unplugged.
+        return !name.empty();
     }
 };
 
@@ -429,6 +453,12 @@ struct SvncPortalLifecycle {
         }
         state = SvncPortalState::Failed;
         if (hasClients) closeWaitingClients = true;
+    }
+
+    bool onPipeWireError(bool hasClients) {
+        if (state != SvncPortalState::Streaming) return false;
+        onTechnicalFailure(screenLocked, hasClients);
+        return true;
     }
 
     bool onScreenLockChanged(bool locked, bool hasRestoreToken) {

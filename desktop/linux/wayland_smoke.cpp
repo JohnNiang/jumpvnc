@@ -131,6 +131,34 @@ static void testCursorBounds() {
            "cursor 384x384 truncated rejected");
 }
 
+static void testCursorEncoding(rfbClientPtr cl) {
+    auto screen = cl->screen;
+    std::vector<uint8_t> pixels(384 * 384 * 4, 0);
+    // A 384x384 source maps pixel (194,194) to the center of the 88x88 RichCursor.
+    auto *color = pixels.data() + (194 * 384 + 194) * 4;
+    color[0] = 128;
+    color[3] = 128;
+    expect(svncSetCursorFromBytes(screen, pixels.data(), 384, 384, 194, 383, true, true),
+           "set maximum-size cursor");
+    auto shape = screen->cursor;
+    expect(shape->width == 88 && shape->height == 88 && shape->xhot == 44 && shape->yhot == 87,
+           "scale cursor and hotspot to the largest square that fits the RFB buffer");
+    expect(shape->mask[44 * 11 + 5] == 0x08 && shape->richSource[(44 * 88 + 44) * 4 + 2] == 255,
+           "scale the mask and unpremultiplied color together");
+    cl->useRichCursorEncoding = TRUE;
+    expect(rfbSendCursorShape(cl), "send large RichCursor through LibVNCServer");
+    cl->useRichCursorEncoding = FALSE;
+
+    expect(svncSetCursorFromBytes(screen, pixels.data(), 384, 192, 383, -1, false, false) &&
+           screen->cursor->width == 125 && screen->cursor->height == 63 &&
+           screen->cursor->xhot == 124 && screen->cursor->yhot == 0,
+           "preserve non-square cursor proportions and clamp the hotspot");
+    expect(svncSetCursorFromBytes(screen, pixels.data(), 256, 24, 127, 10, false, true) &&
+           screen->cursor->width == 256 && screen->cursor->height == 24 &&
+           screen->cursor->xhot == 127 && screen->cursor->yhot == 10,
+           "leave fitting cursors unchanged");
+}
+
 static void testPipeWireRefresh() {
     bool pending = false;
     expect(!svncTakePipeWireRefresh(pending, false, true), "ordinary frame uses damage");
@@ -250,6 +278,31 @@ static void testPendingClipboardState() {
     expect(!clip.dirty && clip.text.empty(), "pending text cleared while client handshaking");
 }
 
+static void testWaylandFrameState() {
+    SvncWaylandFrameState state;
+    expect(state.updateConstraints(1920, 1080, 0, true) && state.configured() && !state.published,
+           "valid Wayland constraints alone cannot expose probe pixels");
+    state.published = true;
+    expect(!state.updateConstraints(1920, 1080, 0, true) && state.published,
+           "repeated constraints retain a live frame");
+    expect(state.updateConstraints(1920, 1080, 0, false) && !state.configured() && !state.published,
+           "no supported SHM format invalidates the old frame");
+    expect(state.updateConstraints(1920, 1080, 0, true) && !state.published,
+           "restoring constraints requires a fresh frame");
+    state.published = true;
+    expect(state.updateConstraints(1920, 1080, 1, true) && !state.published,
+           "format change invalidates prior pixels");
+    state.published = true;
+    expect(state.updateConstraints(1280, 720, 1, true) && !state.published,
+           "size change invalidates prior pixels");
+    expect(state.updateConstraints(0, 720, 1, true) && !state.configured(),
+           "a missing Wayland buffer size must not inherit the previous batch");
+    expect(state.updateConstraints(kSvncMaxDimension + 1, 1, 1, true) && !state.configured(),
+           "oversized Wayland dimension rejected");
+    expect(state.updateConstraints(16384, 16384, 1, true) && !state.configured(),
+           "oversized Wayland pixel count rejected");
+}
+
 static void testWaylandOutputMatching() {
     SvncWaylandOutputIdentity dp1{"DP-1", "Dell U2720Q", "Dell Inc.", "DELL U2720Q"};
     SvncWaylandOutputIdentity hdmi1{"HDMI-A-1", "LG UltraFine", "LG", "27MD5KL"};
@@ -265,11 +318,11 @@ static void testWaylandOutputMatching() {
     expect(!svncWaylandOutputMatches(dp1, {"DP-1", "", "", ""}), "missing monitor identity on the same port");
     expect(!svncWaylandOutputMatches(unnamed, unnamed), "empty output identity never matches");
 
-    // Fallback without wl_output v4 name
+    // With both displays unplugged, reconnecting the second alone must not resume sharing.
     SvncWaylandOutputIdentity legacyA{"", "", "Dell Inc.", "U2720Q"};
     SvncWaylandOutputIdentity legacyAReplug{"", "", "Dell Inc.", "U2720Q"};
     SvncWaylandOutputIdentity legacyB{"", "", "LG", "27MD5KL"};
-    expect(svncWaylandOutputMatches(legacyA, legacyAReplug), "legacy make+model matches");
+    expect(!svncWaylandOutputMatches(legacyA, legacyAReplug), "make/model cannot distinguish identical monitors");
     expect(!svncWaylandOutputMatches(legacyA, legacyB), "legacy different make+model does not match");
 }
 
@@ -345,7 +398,31 @@ static void testWaylandAutoFallback() {
            "explicit portal mode skips direct");
 }
 
-static void testResizeDuringNegotiation() {
+static void testClipboardCache(rfbClientPtr cl) {
+    SvncPendingClipboard clip;
+    auto sync = [&] { svncSyncClipboard(cl->screen, clip.text, clip.dirty, clip.invalidated); };
+    cl->enableExtendedClipboard = TRUE;
+    cl->extClipboardUserCap = rfbExtendedClipboard_Notify | rfbExtendedClipboard_Provide;
+    cl->extClipboardMaxUnsolicitedSize = 0;
+    clip.completeRead(clip.beginRead(), "first");
+    sync();
+    expect(clip.dirty && !cl->extClipboardData, "wait for the first framebuffer update before Notify");
+    rfbStatRecordMessageSent(cl, rfbFramebufferUpdate, 0, 0);
+    sync();
+    expect(!clip.dirty && cl->extClipboardDataSize == 6, "Notify caches the text for a later Request");
+    clip.invalidate();
+    sync();
+    expect(!cl->extClipboardData && !cl->extClipboardDataSize, "clear revokes the outstanding notification");
+    clip.completeRead(clip.beginRead(), "second");
+    sync();
+    expect(cl->extClipboardDataSize == 7, "new selection can be requested");
+    clip.beginRead();
+    sync();
+    expect(!cl->extClipboardData && !cl->extClipboardDataSize, "replacement revokes old text before read finishes");
+    cl->enableExtendedClipboard = FALSE;
+}
+
+static void testRfbClient() {
     int argc = 1;
     char name[] = "wayland-smoke";
     char *argv[] = {name, nullptr};
@@ -357,10 +434,12 @@ static void testResizeDuringNegotiation() {
     expect(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "RFB socketpair");
     auto cl = rfbNewClient(screen, fds[0]);
     expect(cl != nullptr, "RFB client");
+    testCursorEncoding(cl);
     svncResizeFramebuffer(screen, pixels, 20, 16);
     expect(cl->sock != RFB_INVALID_SOCKET && !cl->newFBSizePending, "resize before ServerInit");
 
     cl->state = rfbClientRec::RFB_NORMAL;
+    testClipboardCache(cl);
     svncResizeFramebuffer(screen, pixels, 24, 20);
     expect(cl->sock != RFB_INVALID_SOCKET, "keep new client before SetEncodings");
     const uint8_t negotiate[] = {rfbSetEncodings, 0, 0, 1, 0xff, 0xff, 0xff, 0x21,
@@ -385,6 +464,8 @@ static void testPortalLifecyclePolicy() {
     lc.state = SvncPortalState::Streaming;
     lc.onSessionClosed();
     expect(lc.state == SvncPortalState::StoppedByUser, "unlocked stop is final");
+    expect(!lc.onPipeWireError(true) && lc.state == SvncPortalState::StoppedByUser &&
+           !lc.takeCloseWaitingClients(), "teardown stream error does not override user stop");
     expect(!lc.onScreenLockChanged(true, true), "immediate lock cannot reclassify a stop");
     expect(!lc.onNewAuthenticatedClient(true), "no auth prompt while screen locked");
     expect(!lc.onScreenLockChanged(false, true), "unlock cannot resume stopped sharing");
@@ -413,6 +494,23 @@ static void testPortalLifecyclePolicy() {
            "late denial closes waiting clients");
     expect(!lc.takeCloseWaitingClients(), "closeWaitingClients is one-shot");
     expect(lc.onNewAuthenticatedClient(false), "reconnect after denial re-requests authorization");
+
+    lc.state = SvncPortalState::Streaming;
+    expect(lc.onPipeWireError(true) && lc.state == SvncPortalState::Failed &&
+           lc.takeCloseWaitingClients(), "stream failure disconnects current viewers");
+    expect(!lc.takeCloseWaitingClients() && !lc.onScreenLockChanged(false, true),
+           "stream failure does not disconnect twice or prompt on unlock");
+
+    lc.state = SvncPortalState::Streaming;
+    expect(lc.onPipeWireError(false) && lc.state == SvncPortalState::Failed &&
+           !lc.takeCloseWaitingClients(), "idle stream failure leaves the next viewer connected");
+    expect(lc.onNewAuthenticatedClient(false), "first viewer after idle failure can request authorization");
+
+    lc.state = SvncPortalState::Streaming;
+    lc.onScreenLockChanged(true, true);
+    expect(lc.onPipeWireError(true) && lc.state == SvncPortalState::SuspendedForLock &&
+           !lc.takeCloseWaitingClients(), "locked stream failure preserves viewers");
+    expect(lc.onScreenLockChanged(false, true), "unlock restores the interrupted stream with a token");
 }
 
 static void testRestoreTokenStore() {
@@ -475,9 +573,10 @@ int main() {
     testPipeWireRefresh();
     testPipeWireFrameBoundsAndMapOffset();
     testPendingClipboardState();
+    testWaylandFrameState();
     testWaylandOutputMatching();
     testWaylandAutoFallback();
-    testResizeDuringNegotiation();
+    testRfbClient();
     testPortalLifecyclePolicy();
     testRestoreTokenStore();
     testNonBlockingWrite();

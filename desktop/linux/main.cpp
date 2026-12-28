@@ -102,7 +102,7 @@ static rfbNewClientAction connected(rfbClientPtr cl) {
     if (clientCount >= 16) return RFB_CLIENT_REFUSE;
     cl->clientData = new ClientInput;
     cl->clientGoneHook = disconnected;
-    cl->viewOnly = viewOnly ? TRUE : FALSE;
+    cl->viewOnly = backend->isViewOnly() ? TRUE : FALSE;
     ++clientCount;
     return RFB_CLIENT_ACCEPT;
 }
@@ -116,7 +116,7 @@ static void pointer(int mask, int x, int y, rfbClientPtr cl) {
 }
 
 static void receiveClipboard(char *data, int size, rfbClientPtr cl, bool unicode) {
-    if (!backend || viewOnly || cl->viewOnly || size < 0 || static_cast<size_t>(size) > kClipboardLimit) return;
+    if (!backend || backend->isViewOnly() || cl->viewOnly || size < 0 || static_cast<size_t>(size) > kClipboardLimit) return;
     if (unicode && size && data[size - 1] == '\0') --size;
     std::string received = unicode ? std::string(data, size) : svncLatin1ToUTF8(data, size);
     if (received.size() > kClipboardLimit || !svncValidUTF8(received)) return;
@@ -226,7 +226,6 @@ int main(int argc, char **argv) {
         return 3;
     }
     std::vector<char> pixels(static_cast<size_t>(width) * height * 4);
-    backend->populateInitialFrame(pixels);
     screen->frameBuffer = pixels.data();
     svncApplyServerFormat(screen);
     screen->desktopName = backend->desktopName();
@@ -267,20 +266,19 @@ int main(int argc, char **argv) {
     }
     printf("READY backend=libvncserver version=%s display=%s desktop=%dx%d listen=127.0.0.1:%d view_only=%d file_transfer=sftp\n",
         LIBVNCSERVER_PACKAGE_VERSION, displayKind,
-        width, height, opts.port, static_cast<int>(viewOnly));
+        width, height, opts.port, static_cast<int>(backend->isViewOnly()));
 
     uint64_t nextCapture = 0, nextCursor = 0;
-    bool captureReady = backend->isAvailable();
-    desktopAvailable = captureReady;
     unsigned activeAuthenticatedClients = 0;
     backend->onAuthenticatedClientsChanged(0, false);
+    bool captureReady = backend->isAvailable();
+    desktopAvailable = captureReady;
 
     auto markUnavailableAndBlank = [&]() {
         auto cit = rfbGetClientIterator(screen);
         while (auto cl = rfbClientIteratorNext(cit)) {
             releaseKeys(cl);
-            // ExtendedClipboard requests can otherwise retrieve the last notification after a stop.
-            cl->extClipboardDataSize = 0;
+            svncClearClipboardCache(cl);
         }
         rfbReleaseClientIterator(cit);
         std::fill(pixels.begin(), pixels.end(), 0);
@@ -338,12 +336,15 @@ int main(int argc, char **argv) {
             }
         }
         if (readyClients != activeAuthenticatedClients || newAuthenticated) {
+            if (!activeAuthenticatedClients) nextCapture = 0;
             activeAuthenticatedClients = readyClients;
             backend->onAuthenticatedClientsChanged(readyClients, newAuthenticated != 0);
         }
+        // The native backend can publish its first frame during event dispatch.
+        if (isWayland && !captureReady && backend->isAvailable()) nextCapture = 0;
         if (activeAuthenticatedClients > 0 && now >= nextCapture) {
-            nextCapture = now + (captureReady ? 33 : 250);
             bool available = backend->capture(screen, pixels);
+            nextCapture = now + (available ? 33 : 250);
             if (!available && captureReady) {
                 markUnavailableAndBlank();
             } else if (available && !captureReady) {

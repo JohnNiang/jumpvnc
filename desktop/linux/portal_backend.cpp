@@ -152,6 +152,7 @@ public:
                             remoteDesktopVer_ > 0;
         if (!viewOnly_ && !hasRemoteDesktop_) {
             fprintf(stderr, "portal.input: org.freedesktop.portal.RemoteDesktop unavailable; continuing view-only.\n");
+            viewOnly_ = true;
         }
         uint32_t clipboardVer = 0;
         hasClipboardPortal_ = hasRemoteDesktop_ &&
@@ -218,8 +219,6 @@ public:
         return true;
     }
 
-    void populateInitialFrame(std::vector<char> &) override {}
-
     void shutdown() override {
         stopPipeWire();
         invalidatePendingClipboard();
@@ -239,9 +238,24 @@ public:
 
     bool processEvents(rfbScreenInfoPtr screen, std::vector<char> &pixels) override {
         if (!bus_) return false;
+        // Handle Session.Closed and lock signals before any teardown-induced stream error.
         if (!pumpDBusNonBlocking()) return false;
+        // capture() is skipped while idle. Retire the failed stream before the next viewer authenticates.
+        if (pwError_.exchange(false) && lifecycle_.onPipeWireError(hasClients_.load())) {
+            stopPipeWire();
+            clearPortalSlots();
+            closePortalSession();
+            if (lifecycle_.screenLocked) {
+                fprintf(stderr, "portal.locked: PipeWire stream interrupted while screen locked; waiting for unlock\n");
+            } else {
+                clearRestoreToken();
+                fprintf(stderr, "portal.error: PipeWire stream failed; waiting for next client connection\n");
+            }
+        }
         pollClipboardRead();
-        svncBroadcastClipboardIfReady(screen, pendingClipboard_.text, pendingClipboard_.dirty);
+        if (isAvailable()) {
+            svncSyncClipboard(screen, pendingClipboard_.text, pendingClipboard_.dirty, pendingClipboard_.invalidated);
+        }
         if (!hasClients_.load() && lifecycle_.state == SvncPortalState::Streaming &&
             hasInitialFrame_.load() && !pwIdlePaused_ && pwStream_) {
             setPipeWireActive(false);
@@ -253,23 +267,6 @@ public:
     }
 
     bool capture(rfbScreenInfoPtr screen, std::vector<char> &pixels) override {
-        // Process D-Bus events first so Session.Closed or ScreenSaver.ActiveChanged
-        // is observed before reacting to any PipeWire error triggered by teardown.
-        if (!pumpDBusNonBlocking()) return false;
-        if (lifecycle_.state == SvncPortalState::Streaming && pwError_.exchange(false)) {
-            stopPipeWire();
-            clearPortalSlots();
-            closePortalSession();
-            if (lifecycle_.screenLocked) {
-                lifecycle_.onSessionClosed();
-                fprintf(stderr, "portal.locked: PipeWire stream interrupted while screen locked; waiting for unlock\n");
-            } else {
-                clearRestoreToken();
-                lifecycle_.onTechnicalFailure(false, false);
-                fprintf(stderr, "portal.error: PipeWire stream failed; waiting for next client connection\n");
-            }
-            return false;
-        }
         if (lifecycle_.state != SvncPortalState::Streaming) {
             return false;
         }
@@ -1970,7 +1967,6 @@ private:
     std::string stateDir_;
     std::string tokenPath_;
     std::string restoreToken_;
-    bool viewOnly_ = false;
     bool pwInitialized_ = false;
 
     sd_bus *bus_ = nullptr;

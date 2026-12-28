@@ -155,6 +155,8 @@ public:
     const char *unavailableMessage() const override {
         switch (captureState_) {
         case CaptureState::OutputDisconnected:
+            if (!capturedOutputId_.hasReliableIdentity())
+                return "capture.unavailable: Wayland output has no stable name; restart to select a display";
             return "capture.unavailable: shared Wayland output disconnected; waiting for original output to reconnect";
         case CaptureState::StoppedByUser:
             return "capture.unavailable: Wayland capture stopped by user or compositor";
@@ -164,7 +166,7 @@ public:
     }
 
     bool isAvailable() const override {
-        return captureState_ == CaptureState::Active && captureSession_ && captureReady_;
+        return captureState_ == CaptureState::Active && captureSession_ && frameState_.published;
     }
 
     bool init(bool viewOnly, int &width, int &height, std::string &error) override {
@@ -195,10 +197,10 @@ public:
             return false;
         }
         if (!viewOnly_) {
-            if (!virtualKeyboardMgr_ || !virtualPointerMgr_ || !seat_) {
-                fprintf(stderr, "wayland.input: virtual keyboard/pointer protocols unavailable; continuing view-only.\n");
-            } else {
-                initVirtualKeyboard();
+            if (virtualKeyboardMgr_ && virtualPointerMgr_ && seat_) initVirtualKeyboard();
+            if (!virtualKeyboard_) {
+                fprintf(stderr, "wayland.input: virtual keyboard/pointer unavailable; continuing view-only.\n");
+                viewOnly_ = true;
             }
         }
         if (dataControlMgr_ && seat_) {
@@ -216,8 +218,8 @@ public:
                 height = 720;
                 return true;
             }
-            if (noSupportedShmFormat_) {
-                error = "Wayland compositor advertised no supported SHM capture format.";
+            if (invalidConstraints_) {
+                error = "Wayland compositor advertised unsupported capture dimensions or SHM format.";
             } else {
                 error = "Timed out waiting for initial Wayland capture frame.";
             }
@@ -228,18 +230,12 @@ public:
         return true;
     }
 
-    void populateInitialFrame(std::vector<char> &pixels) override {
-        if (!frameBuf_.data || !frameBuf_.width || !frameBuf_.height) return;
-        int outW = 0, outH = 0;
-        svncTransformedDimensions(frameBuf_.width, frameBuf_.height, frameTransform_, outW, outH);
-        const size_t expected = static_cast<size_t>(outW) * outH * 4;
-        if (pixels.size() != expected) return;
-        svncUntransformToBGRX(pixels.data(), outW, outH,
-                              static_cast<const uint8_t *>(frameBuf_.data),
-                              frameBuf_.width, frameBuf_.height, frameBuf_.stride,
-                              frameTransform_, isRedBlueSwapped(frameBuf_.format));
-        frameReady_ = false;
-        frameDamages_.clear();
+    void onAuthenticatedClientsChanged(unsigned count, bool) override {
+        if (count) return;
+        discardFrame();
+        // Only the first frame of a session is guaranteed on a static desktop.
+        // Keep listening for a stop while idle. Restart only on the same live source.
+        restartCapture_ = true;
     }
 
     void shutdown() override {
@@ -297,28 +293,17 @@ public:
 
     bool processEvents(rfbScreenInfoPtr screen, std::vector<char> &pixels) override {
         if (!pumpWaylandNonBlocking()) return false;
-        if (!isAvailable()) return true;
-        pollClipboardRead();
-        svncBroadcastClipboardIfReady(screen, pendingClipboard_.text, pendingClipboard_.dirty);
-        if (screen && screen->clientHead) {
+        if (captureState_ == CaptureState::Active && !restartCapture_ && screen && screen->clientHead) {
             applyReadyFrame(screen, pixels);
-            applyCursorUpdates(screen);
         }
+        pollClipboardRead();
+        if (!isAvailable()) return true;
+        svncSyncClipboard(screen, pendingClipboard_.text, pendingClipboard_.dirty, pendingClipboard_.invalidated);
+        if (screen && screen->clientHead) applyCursorUpdates(screen);
         return true;
     }
 
     bool capture(rfbScreenInfoPtr screen, std::vector<char> &pixels) override {
-        if (needFallbackPaintCursors_) {
-            needFallbackPaintCursors_ = false;
-            if (captureState_ == CaptureState::Active) {
-                OutputInfo *current = findOutputByGlobalName(activeOutputName_);
-                if (current) {
-                    startCaptureOnOutput(*current);
-                } else {
-                    enterOutputDisconnected(activeOutputName_);
-                }
-            }
-        }
         if (captureState_ == CaptureState::OutputDisconnected) {
             OutputInfo *reconnected = findReconnectedOriginalOutput();
             if (!reconnected || !startCaptureOnOutput(*reconnected)) {
@@ -327,15 +312,18 @@ public:
             fprintf(stderr, "wayland.output: original output reconnected; resuming capture\n");
         }
         if (captureState_ != CaptureState::Active || !captureSession_) return false;
-        if (captureReady_ && !frameInFlight_) {
-            submitCaptureFrame();
-        }
+        if (restartCapture_ && !restartCaptureSession()) return false;
         applyReadyFrame(screen, pixels);
+        if (frameState_.configured() && !captureFrame_ && !submitCaptureFrame()) {
+            restartCapture_ = frameState_.published;
+            discardFrame();
+            return false;
+        }
         return isAvailable();
     }
 
     void pollCursor(rfbScreenInfoPtr screen) override {
-        if (captureState_ != CaptureState::Active) return;
+        if (!isAvailable()) return;
         if (cursorCaptureSession_ && cursorConstraintsReady_ && !cursorFrameInFlight_ && cursorInside_) {
             submitCursorFrame();
         }
@@ -511,7 +499,7 @@ public:
     }
 
     void setClipboardText(const std::string &utf8Text) override {
-        if (!isAvailable() || !dataControlMgr_ || !dataDevice_) return;
+        if (viewOnly_ || !isAvailable() || !dataControlMgr_ || !dataDevice_) return;
         invalidatePendingClipboard();
 
         auto *holder = new ClipboardSourceHolder{this, nullptr, utf8Text};
@@ -795,14 +783,6 @@ private:
         }
     }
 
-    OutputInfo *findOutputByGlobalName(uint32_t globalName) const {
-        if (!globalName) return nullptr;
-        for (const auto &out : outputs_) {
-            if (out && out->globalName == globalName) return out.get();
-        }
-        return nullptr;
-    }
-
     OutputInfo *findReconnectedOriginalOutput() const {
         if (!capturedOutputId_.hasReliableIdentity()) return nullptr;
         OutputInfo *matched = nullptr;
@@ -835,7 +815,7 @@ private:
         activeOutputName_ = out.globalName;
         capturedOutputId_ = out.identity;
         otherOutputsAtDisconnect_.clear();
-        noSupportedShmFormat_ = false;
+        restartCapture_ = false;
         captureSource_ = ext_output_image_capture_source_manager_v1_create_source(captureSourceMgr_, out.output);
         if (!captureSource_) return false;
 
@@ -877,30 +857,60 @@ private:
             } else {
                 virtualPointer_ = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(virtualPointerMgr_, seat_);
             }
+            if (!virtualPointer_) {
+                fprintf(stderr, "wayland.input: virtual pointer unavailable; continuing view-only.\n");
+                viewOnly_ = true;
+            }
         }
         captureState_ = CaptureState::Active;
         wl_display_flush(display_);
         return true;
     }
 
-    void destroyCaptureSession() {
-        destroyCursorCaptureSession();
-
+    void discardFrame() {
         if (captureFrame_) {
             ext_image_copy_capture_frame_v1_destroy(captureFrame_);
             captureFrame_ = nullptr;
         }
-        frameInFlight_ = false;
         frameReady_ = false;
-        captureReady_ = false;
-        bufferHasFullCopy_ = false;
-        needReallocBuffer_ = true;
-        pendingWidth_ = pendingHeight_ = 0;
-        targetWidth_ = targetHeight_ = targetShmFormat_ = 0;
-        frameTransform_ = kSvncTransformNormal;
-        pendingFormats_.clear();
+        frameState_.published = false;
         frameDamages_.clear();
         frameBuf_.destroy();
+    }
+
+    bool restartCaptureSession() {
+        if (retiringSession_) return false;
+        const uint32_t options = (cursorCaptureSession_ && !cursorSessionUnsupported_)
+            ? 0u : static_cast<uint32_t>(EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
+        auto *next = ext_image_copy_capture_manager_v1_create_session(captureMgr_, captureSource_, options);
+        discardFrame();
+        if (!next) return false;
+        if (cursorSessionUnsupported_) destroyCursorCaptureSession();
+        // Keep the previous session's stopped listener until the compositor
+        // acknowledges the replacement, including stops already in transit.
+        retiringSession_ = captureSession_;
+        captureSession_ = next;
+        ext_image_copy_capture_session_v1_add_listener(captureSession_, &kCaptureSessionListener, this);
+        frameState_ = {};
+        invalidConstraints_ = false;
+        pendingWidth_ = pendingHeight_ = 0;
+        pendingFormats_.clear();
+        restartCapture_ = false;
+        return true;
+    }
+
+    void destroyCaptureSession() {
+        destroyCursorCaptureSession();
+        discardFrame();
+        frameState_ = {};
+        invalidConstraints_ = false;
+        pendingWidth_ = pendingHeight_ = 0;
+        frameTransform_ = kSvncTransformNormal;
+        pendingFormats_.clear();
+        if (retiringSession_) {
+            ext_image_copy_capture_session_v1_destroy(retiringSession_);
+            retiringSession_ = nullptr;
+        }
         if (captureSession_) {
             ext_image_copy_capture_session_v1_destroy(captureSession_);
             captureSession_ = nullptr;
@@ -913,29 +923,20 @@ private:
     }
 
     bool submitCaptureFrame() {
-        if (!isAvailable() || frameInFlight_) return false;
-        if (needReallocBuffer_ || frameBuf_.width != targetWidth_ || frameBuf_.height != targetHeight_ ||
-            frameBuf_.format != targetShmFormat_) {
-            if (!frameBuf_.allocate(shm_, targetWidth_, targetHeight_, targetShmFormat_)) {
-                return false;
-            }
-            needReallocBuffer_ = false;
-            bufferHasFullCopy_ = false;
-        }
+        if (!frameBuf_.buffer &&
+            !frameBuf_.allocate(shm_, frameState_.width, frameState_.height, frameState_.format)) return false;
         captureFrame_ = ext_image_copy_capture_session_v1_create_frame(captureSession_);
         if (!captureFrame_) return false;
         ext_image_copy_capture_frame_v1_add_listener(captureFrame_, &kCaptureFrameListener, this);
         ext_image_copy_capture_frame_v1_attach_buffer(captureFrame_, frameBuf_.buffer);
-        if (!bufferHasFullCopy_) {
+        if (!frameState_.published) {
             ext_image_copy_capture_frame_v1_damage_buffer(captureFrame_, 0, 0,
                                                           static_cast<int32_t>(frameBuf_.width),
                                                           static_cast<int32_t>(frameBuf_.height));
         }
         frameDamages_.clear();
-        frameInFlight_ = true;
         ext_image_copy_capture_frame_v1_capture(captureFrame_);
-        wl_display_flush(display_);
-        return true;
+        return wl_display_flush(display_) >= 0 || errno == EAGAIN;
     }
 
     bool submitCursorFrame() {
@@ -980,8 +981,8 @@ private:
         const uint64_t deadline = svncMonotonicMillis() + timeoutMs;
         int wlFd = wl_display_get_fd(display_);
         while (svncMonotonicMillis() < deadline) {
-            if (captureState_ != CaptureState::Active || noSupportedShmFormat_) return false;
-            if (captureReady_ && !frameInFlight_ && !frameReady_) {
+            if (captureState_ != CaptureState::Active || invalidConstraints_) return false;
+            if (frameState_.configured() && !captureFrame_ && !frameReady_) {
                 if (!submitCaptureFrame()) return false;
             }
             if (frameReady_) return true;
@@ -1039,7 +1040,7 @@ private:
         }
         const bool swapRB = isRedBlueSwapped(frameBuf_.format);
         const uint8_t *src = static_cast<const uint8_t *>(frameBuf_.data);
-        if (frameTransform_ != kSvncTransformNormal || resized || frameDamages_.empty()) {
+        if (!frameState_.published || frameTransform_ != kSvncTransformNormal || resized || frameDamages_.empty()) {
             svncUntransformToBGRX(pixels.data(), w, h, src,
                                   frameBuf_.width, frameBuf_.height, frameBuf_.stride,
                                   frameTransform_, swapRB);
@@ -1059,6 +1060,7 @@ private:
                 rfbMarkRectAsModified(screen, x1, y1, x2, y2);
             }
         }
+        frameState_.published = true;
         frameReady_ = false;
         frameDamages_.clear();
     }
@@ -1187,42 +1189,42 @@ private:
     static void onPtrAxisDiscrete(void *, wl_pointer *, uint32_t, int32_t) {}
 
     // Main capture session listener
-    static void onCaptureBufferSize(void *data, ext_image_copy_capture_session_v1 *, uint32_t w, uint32_t h) {
+    static void onCaptureBufferSize(void *data, ext_image_copy_capture_session_v1 *session, uint32_t w, uint32_t h) {
         auto *self = static_cast<WaylandBackend *>(data);
+        if (session != self->captureSession_) return;
         self->pendingWidth_ = w;
         self->pendingHeight_ = h;
     }
-    static void onCaptureShmFormat(void *data, ext_image_copy_capture_session_v1 *, uint32_t fmt) {
+    static void onCaptureShmFormat(void *data, ext_image_copy_capture_session_v1 *session, uint32_t fmt) {
         auto *self = static_cast<WaylandBackend *>(data);
+        if (session != self->captureSession_) return;
         if (self->pendingFormats_.size() < 64) self->pendingFormats_.push_back(fmt);
     }
     static void onCaptureDmabufDevice(void *, ext_image_copy_capture_session_v1 *, wl_array *) {}
     static void onCaptureDmabufFormat(void *, ext_image_copy_capture_session_v1 *, uint32_t, wl_array *) {}
-    static void onCaptureDone(void *data, ext_image_copy_capture_session_v1 *) {
+    static void onCaptureDone(void *data, ext_image_copy_capture_session_v1 *session) {
         auto *self = static_cast<WaylandBackend *>(data);
-        uint32_t chosen = 0;
-        if (self->pendingWidth_ && self->pendingHeight_ &&
-            pickSupportedShmFormat(self->pendingFormats_, chosen)) {
-            if (self->targetWidth_ != self->pendingWidth_ ||
-                self->targetHeight_ != self->pendingHeight_ ||
-                self->targetShmFormat_ != chosen) {
-                self->targetWidth_ = self->pendingWidth_;
-                self->targetHeight_ = self->pendingHeight_;
-                self->targetShmFormat_ = chosen;
-                self->needReallocBuffer_ = true;
-            }
-            self->captureReady_ = true;
-            self->noSupportedShmFormat_ = false;
-        } else if (!self->captureReady_) {
-            self->noSupportedShmFormat_ = true;
+        if (session != self->captureSession_) return;
+        if (self->retiringSession_) {
+            ext_image_copy_capture_session_v1_destroy(self->retiringSession_);
+            self->retiringSession_ = nullptr;
         }
+        uint32_t chosen = 0;
+        const bool supported = pickSupportedShmFormat(self->pendingFormats_, chosen);
+        if (self->frameState_.updateConstraints(self->pendingWidth_, self->pendingHeight_, chosen, supported)) {
+            self->discardFrame();
+            // Submit immediately rather than waiting for the next unavailable-desktop poll.
+            if (self->captureState_ == CaptureState::Active && !self->restartCapture_ &&
+                self->frameState_.configured() && !self->submitCaptureFrame()) self->discardFrame();
+        }
+        self->invalidConstraints_ = !self->frameState_.configured();
+        self->pendingWidth_ = self->pendingHeight_ = 0;
         self->pendingFormats_.clear();
     }
     static void onCaptureStopped(void *data, ext_image_copy_capture_session_v1 *) {
         auto *self = static_cast<WaylandBackend *>(data);
         if (self->captureState_ != CaptureState::Active) return;
         self->captureState_ = CaptureState::StoppedByUser;
-        self->captureReady_ = false;
         self->invalidatePendingClipboard();
     }
 
@@ -1238,21 +1240,18 @@ private:
     static void onFramePresentationTime(void *, ext_image_copy_capture_frame_v1 *, uint32_t, uint32_t, uint32_t) {}
     static void onFrameReady(void *data, ext_image_copy_capture_frame_v1 *frame) {
         auto *self = static_cast<WaylandBackend *>(data);
+        if (self->captureFrame_ != frame) return;
         ext_image_copy_capture_frame_v1_destroy(frame);
-        if (self->captureFrame_ == frame) self->captureFrame_ = nullptr;
-        self->frameInFlight_ = false;
-        self->bufferHasFullCopy_ = true;
+        self->captureFrame_ = nullptr;
         self->frameReady_ = true;
     }
     static void onFrameFailed(void *data, ext_image_copy_capture_frame_v1 *frame, uint32_t reason) {
         auto *self = static_cast<WaylandBackend *>(data);
-        ext_image_copy_capture_frame_v1_destroy(frame);
-        if (self->captureFrame_ == frame) self->captureFrame_ = nullptr;
-        self->frameInFlight_ = false;
-        self->frameDamages_.clear();
-        if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS) {
-            self->needReallocBuffer_ = true;
-        } else if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED) {
+        if (self->captureFrame_ != frame) return;
+        // A retry in a session that already delivered pixels can wait forever for damage.
+        if (self->frameState_.published) self->restartCapture_ = true;
+        self->discardFrame();
+        if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED) {
             onCaptureStopped(self, self->captureSession_);
         }
     }
@@ -1309,7 +1308,7 @@ private:
         if (self->captureState_ == CaptureState::Active && !self->cursorSessionUnsupported_) {
             fprintf(stderr, "wayland.cursor: cursor capture stopped; falling back to composited cursor\n");
             self->cursorSessionUnsupported_ = true;
-            self->needFallbackPaintCursors_ = true;
+            self->restartCapture_ = true;
         }
     }
 
@@ -1411,7 +1410,7 @@ private:
     }
     static void onDataSourceSend(void *data, ext_data_control_source_v1 *, const char *, int32_t fd) {
         auto *holder = static_cast<ClipboardSourceHolder *>(data);
-        if (holder->backend->isAvailable()) {
+        if (holder->backend->captureState_ == CaptureState::Active) {
             svncWriteAllNonBlocking(fd, holder->text, svncMonotonicMillis, 200);
         }
         close(fd);
@@ -1505,7 +1504,6 @@ private:
         onDataSourceCancelled,
     };
 
-    bool viewOnly_ = false;
     wl_display *display_ = nullptr;
     wl_registry *registry_ = nullptr;
     wl_shm *shm_ = nullptr;
@@ -1525,18 +1523,16 @@ private:
     uint32_t activeOutputName_ = 0;
     SvncWaylandOutputIdentity capturedOutputId_;
     std::set<uint32_t> otherOutputsAtDisconnect_;
-    bool noSupportedShmFormat_ = false;
+    bool invalidConstraints_ = false;
     ext_image_capture_source_v1 *captureSource_ = nullptr;
     ext_image_copy_capture_session_v1 *captureSession_ = nullptr;
     ext_image_copy_capture_frame_v1 *captureFrame_ = nullptr;
     uint32_t pendingWidth_ = 0, pendingHeight_ = 0;
     std::vector<uint32_t> pendingFormats_;
-    uint32_t targetWidth_ = 0, targetHeight_ = 0, targetShmFormat_ = 0;
+    SvncWaylandFrameState frameState_;
+    ext_image_copy_capture_session_v1 *retiringSession_ = nullptr;
+    bool restartCapture_ = false;
     uint32_t frameTransform_ = kSvncTransformNormal;
-    bool captureReady_ = false;
-    bool needReallocBuffer_ = true;
-    bool bufferHasFullCopy_ = false;
-    bool frameInFlight_ = false;
     bool frameReady_ = false;
     std::vector<Rect> frameDamages_;
     ShmBuffer frameBuf_;
@@ -1556,7 +1552,6 @@ private:
     bool cursorInside_ = true;
     bool cursorPosDirty_ = false;
     bool cursorSessionUnsupported_ = false;
-    bool needFallbackPaintCursors_ = false;
     int cursorX_ = 0, cursorY_ = 0;
     int cursorPendingHotX_ = 0, cursorPendingHotY_ = 0;
     int cursorHotX_ = 0, cursorHotY_ = 0;

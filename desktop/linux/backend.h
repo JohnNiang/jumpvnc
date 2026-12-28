@@ -174,13 +174,37 @@ inline bool svncSetCursorFromBytes(rfbScreenInfoPtr screen, const uint8_t *src,
                                    uint32_t width, uint32_t height, int hotX, int hotY,
                                    bool swapRB, bool hasAlpha) {
     if (!screen || !src || !width || !height || width > 384 || height > 384) return false;
-    const size_t count = static_cast<size_t>(width) * height;
+    // LibVNCServer's rfbSendCursorShape requires the entire 32-bit RichCursor,
+    // row-padded mask and both headers to fit in a single update buffer.
+    const uint32_t headers = sz_rfbFramebufferUpdateRectHeader + sz_rfbXCursorColors;
+    const uint32_t longest = std::max(width, height);
+    uint32_t w = width, h = height;
+    for (uint32_t side = longest; headers + (4 * w + (w + 7) / 8) * h > UPDATE_BUF_SIZE;) {
+        --side;
+        w = std::max(1u, (width * side + longest / 2) / longest);
+        h = std::max(1u, (height * side + longest / 2) / longest);
+    }
+    auto mapPixel = [](int pos, int from, int to) {
+        return (2 * std::clamp(pos, 0, from - 1) + 1) * to / (2 * from);
+    };
+    const size_t count = static_cast<size_t>(w) * h;
+    std::vector<uint8_t> scaled;
+    if (w != width || h != height) {
+        scaled.resize(count * 4);
+        for (uint32_t y = 0; y < h; ++y) {
+            const auto *row = src + mapPixel(y, h, height) * width * 4;
+            for (uint32_t x = 0; x < w; ++x) {
+                memcpy(scaled.data() + (y * w + x) * 4, row + mapPixel(x, w, width) * 4, 4);
+            }
+        }
+        src = scaled.data();
+    }
     std::vector<char> source(count, ' '), mask(count, ' ');
     for (size_t i = 0; i < count; ++i) {
         uint8_t a = hasAlpha ? src[i * 4 + 3] : 255;
         if (a) mask[i] = 'x';
     }
-    auto shape = rfbMakeXCursor(static_cast<int>(width), static_cast<int>(height), source.data(), mask.data());
+    auto shape = rfbMakeXCursor(w, h, source.data(), mask.data());
     if (!shape) return false;
     shape->richSource = static_cast<unsigned char *>(malloc(count * 4));
     if (!shape->richSource) {
@@ -201,23 +225,34 @@ inline bool svncSetCursorFromBytes(rfbScreenInfoPtr screen, const uint8_t *src,
         shape->richSource[i * 4 + 3] = 0;
     }
     shape->cleanupRichSource = TRUE;
-    shape->xhot = static_cast<unsigned short>(std::clamp(hotX, 0, static_cast<int>(width - 1)));
-    shape->yhot = static_cast<unsigned short>(std::clamp(hotY, 0, static_cast<int>(height - 1)));
+    shape->xhot = mapPixel(hotX, width, w);
+    shape->yhot = mapPixel(hotY, height, h);
     rfbSetCursor(screen, shape);
     return true;
 }
 
-inline void svncBroadcastClipboardIfReady(rfbScreenInfoPtr screen, const std::string &utf8Text, bool &dirty) {
-    if (!dirty) return;
+// ExtendedClipboard stores the text per viewer between Notify and Request.
+inline void svncClearClipboardCache(rfbClientPtr cl) {
+    free(cl->extClipboardData);
+    cl->extClipboardData = nullptr;
+    cl->extClipboardDataSize = 0;
+}
+
+inline void svncSyncClipboard(rfbScreenInfoPtr screen, const std::string &utf8Text,
+                              bool &dirty, bool &invalidated) {
+    if (!dirty && !invalidated) return;
     // The library broadcast includes handshaking sockets. Delay until all clients authenticate.
-    bool authenticated = true, hasClients = false;
+    bool authenticated = true, hasViewer = false;
     auto it = rfbGetClientIterator(screen);
     while (auto cl = rfbClientIteratorNext(it)) {
-        hasClients = true;
+        if (invalidated) svncClearClipboardCache(cl);
         if (cl->state != rfbClientRec::RFB_NORMAL) authenticated = false;
+        // ServerInit precedes clipboard negotiation. Hold idle changes until a viewer has a frame.
+        if (rfbStatGetMessageCountSent(cl, rfbFramebufferUpdate)) hasViewer = true;
     }
     rfbReleaseClientIterator(it);
-    if (!hasClients || !authenticated) return;
+    invalidated = false;
+    if (!dirty || !hasViewer || !authenticated) return;
     std::string latin = svncUTF8ToLatin1(utf8Text);
     rfbSendServerCutTextUTF8(screen, const_cast<char *>(utf8Text.data()), static_cast<int>(utf8Text.size()),
                              latin.data(), static_cast<int>(latin.size()));
@@ -232,13 +267,16 @@ struct ClientInput {
 };
 
 class DesktopBackend {
+protected:
+    bool viewOnly_ = false;
+
 public:
     virtual ~DesktopBackend() = default;
+    bool isViewOnly() const { return viewOnly_; }
     virtual const char *desktopName() const = 0;
     virtual const char *unavailableMessage() const = 0;
     virtual bool isAvailable() const { return true; }
     virtual bool init(bool viewOnly, int &width, int &height, std::string &error) = 0;
-    virtual void populateInitialFrame(std::vector<char> &pixels) = 0;
     virtual void shutdown() = 0;
     virtual bool processEvents(rfbScreenInfoPtr screen, std::vector<char> &pixels) = 0;
     virtual bool capture(rfbScreenInfoPtr screen, std::vector<char> &pixels) = 0;
