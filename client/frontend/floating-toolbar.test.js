@@ -1,6 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { menuPosition, railPosition } from './floating-toolbar.js';
+import { menuPosition, railPosition, syncSecureAttention } from './floating-toolbar.js';
+
+test('Ctrl+Alt+Del follows the remote Windows desktop across renames and reconnects', () => {
+  const button = {};
+  for (const name of [
+    'JumpVNC Server / LibVNCServer / Windows',
+    'JumpVNC Server / LibVNCServer / Windows DXGI',
+    'SuperVNC Server / LibVNCServer / Windows DXGI',
+  ]) {
+    syncSecureAttention(button, name);
+    assert.deepEqual(button, { hidden: false, disabled: false });
+  }
+  for (const name of ['Linux X11', 'Linux Wayland', 'Linux Wayland Portal', 'Windows test']) {
+    syncSecureAttention(button, 'JumpVNC Server / LibVNCServer / ' + name);
+    assert.deepEqual(button, { hidden: true, disabled: true });
+  }
+  syncSecureAttention(button, 'JumpVNC Server / LibVNCServer / Windows');
+  syncSecureAttention(button);
+  assert.deepEqual(button, { hidden: true, disabled: true });
+});
 
 const view = { width: 1180, height: 748 };
 const menu = { width: 210, height: 258 };
