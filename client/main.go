@@ -22,11 +22,14 @@ var transferProgress = mygo.NewEvent[Progress]("transfer-progress")
 var appIcon []byte
 
 type Desktop struct {
-	mu      sync.Mutex
-	current *session
+	pending    sync.Mutex
+	cancelDial context.CancelFunc
+	mu         sync.Mutex
+	current    *session
 }
 
 type Connection struct {
+	ViewOnly  bool              `json:"viewOnly,omitempty"`
 	Retryable bool              `json:"retryable,omitempty"`
 	Auth      *AuthChallenge    `json:"auth,omitempty"`
 	HostKey   *HostKeyChallenge `json:"hostKey,omitempty"`
@@ -39,6 +42,10 @@ type Connection struct {
 func (*Desktop) Defaults() Profile { return defaultProfile() }
 
 func (d *Desktop) Connect(p Profile) (Connection, error) {
+	return d.connect(p, nil)
+}
+
+func (d *Desktop) connect(p Profile, notify func(string)) (Connection, error) {
 	p = p.withDefaults()
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -58,14 +65,26 @@ func (d *Desktop) Connect(p Profile) (Connection, error) {
 			return Connection{}, err
 		}
 	}
-	s, url, err := openSession(p)
+	dial, cancel := context.WithCancel(context.Background())
+	d.pending.Lock()
+	d.cancelDial = cancel
+	d.pending.Unlock()
+	s, url, err := openSessionWithConfirmation(dial, p, notify)
+	d.pending.Lock()
+	d.cancelDial = nil
+	d.pending.Unlock()
+	cancel()
 	if err != nil {
 		var auth *AuthChallenge
 		if errors.As(err, &auth) {
 			return Connection{Auth: auth}, nil
 		}
 		if p.launchKey == nil && (p.Transport == "forward" || p.Transport == "subsystem") && strings.Contains(err.Error(), "unable to authenticate") {
-			return Connection{Auth: &AuthChallenge{Fields: []string{"user", "sshPassword"}, Message: "SSH 认证失败，请填写账号和密码"}}, nil
+			message := "SSH 认证失败，请填写账号和密码"
+			if p.Transport == "subsystem" {
+				message = "SVNC-2001"
+			}
+			return Connection{Auth: &AuthChallenge{Fields: []string{"user", "sshPassword"}, Message: message}}, nil
 		}
 		var challenge *HostKeyChallenge
 		if errors.As(err, &challenge) {
@@ -74,21 +93,31 @@ func (d *Desktop) Connect(p Profile) (Connection, error) {
 		return Connection{}, err
 	}
 	d.current = s
-	return Connection{ID: s.id, URL: url, Password: password, Files: s.ssh != nil}, nil
+	return Connection{ID: s.id, URL: url, Password: password, Files: s.ssh != nil && !s.screenOnly.Load(), ViewOnly: s.screenOnly.Load()}, nil
 }
 
 func (d *Desktop) Disconnect() { d.disconnect() }
 
 func (d *Desktop) disconnect() bool {
+	lost, _ := d.finishSession()
+	return lost
+}
+
+func (d *Desktop) finishSession() (bool, string) {
+	d.pending.Lock()
+	if d.cancelDial != nil {
+		d.cancelDial()
+	}
+	d.pending.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.current == nil {
-		return false
+		return false, ""
 	}
 	s := d.current
 	s.close()
 	d.current = nil
-	return s.networkLost
+	return s.networkLost, s.desktopFailure()
 }
 
 func (d *Desktop) active() (*session, error) {
@@ -122,7 +151,7 @@ func (d *Desktop) Mkdir(directory, name string) error {
 	if err := fileName(name); err != nil {
 		return err
 	}
-	return s.files.Mkdir(path.Join(directory, name))
+	return s.fileError(s.files.Mkdir(path.Join(directory, name)))
 }
 
 func (d *Desktop) uploadDialog(ctx context.Context, directory, locale string, folder bool) (TransferResult, error) {
@@ -214,7 +243,7 @@ func (d *Desktop) Download(ctx context.Context, remotes []string, locale string)
 	if len(remotes) == 1 {
 		info, err := s.files.Lstat(remotes[0])
 		if err != nil {
-			return TransferResult{}, err
+			return TransferResult{}, s.fileError(err)
 		}
 		batch.folder = info.IsDir()
 		batch.saveFile = !batch.folder
@@ -253,10 +282,10 @@ func (d *Desktop) fileSession() (*session, error) {
 		return nil, err
 	}
 	s.filesMu.Lock()
-	ready := s.files != nil
+	err = s.fileAccessError()
 	s.filesMu.Unlock()
-	if !ready {
-		return nil, errors.New("文件传输不可用，桌面连接不受影响")
+	if err != nil {
+		return nil, err
 	}
 	return s, nil
 }
@@ -287,7 +316,7 @@ func main() {
 		return
 	}
 	viewer := &Viewer{sessions: make(map[*mygo.Page]*viewerSession)}
-	manager := &Manager{viewer: viewer, confirmExit: true}
+	manager := &Manager{viewer: viewer, confirmExit: true, managed: launch != nil}
 	mygo.Bind(manager)
 	mygo.Bind(viewer)
 	mygo.App.OnOpenFile(manager.queueImport)

@@ -41,6 +41,10 @@ func (s *Server) session(ctx context.Context, incoming ssh.NewChannel, log *slog
 				s.vncSubsystem(ctx, channel, requests, req, log.With("subsystem", "vnc"))
 				return
 			}
+			if subsystem.Name == "sftp" && !allowFiles(ctx) {
+				rejectRequest(req, log)
+				return
+			}
 			if subsystem.Name != "sftp" || s.files == nil {
 				rejectRequest(req, log)
 				continue
@@ -91,10 +95,18 @@ func rejectRequest(req *ssh.Request, log *slog.Logger) {
 }
 
 func (s *Server) vncSubsystem(ctx context.Context, channel ssh.Channel, requests <-chan *ssh.Request, req *ssh.Request, log *slog.Logger) {
+	finish, ok := claimDesktop(ctx)
+	if !ok {
+		rejectRequest(req, log)
+		return
+	}
+	defer finish()
 	backend, err := s.dialVNC(ctx)
 	if err != nil {
+		// Out-of-band, so neither old viewers nor RFB readers see extra bytes.
+		_, _ = channel.SendRequest("svnc-error@jumpvnc", false, []byte("SVNC-3001"))
 		rejectRequest(req, log)
-		log.Info("vnc.subsystem", "result", "failed", "reason", "backend_unavailable")
+		log.Info("vnc.subsystem", "result", "failed", "reason", "backend_unavailable", "svnc_code", "SVNC-3001")
 		return
 	}
 	defer backend.Close()

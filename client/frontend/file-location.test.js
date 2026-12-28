@@ -15,7 +15,8 @@ test('only a failed or timed out file service can retry, using the same desktop'
   const calls = [], changes = [];
   const location = { permissions: { upload: false, download: true } };
   const results = [{ state: 'failed' }, { state: 'timeout' }, { state: 'ready', location }];
-  const service = backgroundFiles(async id => {
+  const service = backgroundFiles(async (method, id) => {
+    assert.equal(method, 'OpenFiles');
     calls.push(id);
     return results.shift();
   }, (state, path) => changes.push([state, path]));
@@ -39,7 +40,7 @@ test('only a failed or timed out file service can retry, using the same desktop'
 test('a stale file response cannot enable a disconnected or denied desktop', async () => {
   const old = Promise.withResolvers();
   const calls = [], states = [];
-  const service = backgroundFiles(id => {
+  const service = backgroundFiles((method, id) => {
     calls.push(id);
     return id === 'old' ? old.promise : { state: 'denied' };
   }, state => states.push(state));
@@ -53,6 +54,48 @@ test('a stale file response cannot enable a disconnected or denied desktop', asy
   assert.equal(service.ready, false);
   assert.deepEqual(states, ['loading', 'loading', 'denied']);
   assert.deepEqual(calls, ['old', 'new']);
+});
+
+test('a late subsystem denial clears advertised permissions for this desktop only', async () => {
+  for (const operation of ['List', 'Mkdir', 'UploadDrop']) {
+    const changes = [], calls = [];
+    const service = backgroundFiles(async method => {
+      calls.push(method);
+      if (method === 'OpenFiles') return { state: 'ready', location: { permissions: { upload: true, download: true } } };
+      if (method === 'UploadDrop') return { error: 'file-service-denied', name: 'report.pdf' };
+      throw new Error('file-service-denied');
+    }, (state, path) => changes.push([state, path]));
+    await service.connect('desktop');
+    if (operation === 'UploadDrop') {
+      assert.equal((await service.request(operation)).name, 'report.pdf');
+    } else {
+      await assert.rejects(service.request(operation), /file-service-denied/);
+    }
+    assert.deepEqual(changes.at(-1), ['denied', undefined]);
+    assert.equal(service.available, true);
+    assert.equal(service.ready, false);
+    await service.retry();
+    assert.deepEqual(calls, ['OpenFiles', operation]);
+    await service.connect('other');
+    assert.equal(service.ready, true);
+  }
+});
+
+test('directory errors and a previous desktop’s late denial do not disable the current service', async () => {
+  const old = Promise.withResolvers();
+  const service = backgroundFiles(async (method, path) => {
+    if (method === 'OpenFiles') return { state: 'ready' };
+    if (path === '/old') return old.promise;
+    throw new Error('无权访问此目录');
+  }, () => {});
+  await service.connect('first');
+  const pending = service.request('List', '/old');
+  service.reset();
+  await service.connect('second');
+  old.reject(new Error('file-service-denied'));
+  await assert.rejects(pending, /file-service-denied/);
+  await assert.rejects(service.request('List', '/private'), /无权访问此目录/);
+  assert.equal(service.ready, true);
 });
 
 test('file actions enforce permissions for both single and batch downloads', () => {

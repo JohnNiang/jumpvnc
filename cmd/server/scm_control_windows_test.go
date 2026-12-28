@@ -58,7 +58,7 @@ func TestInstalledServiceTrayUI(t *testing.T) {
 	}
 	if !tray.canConfigure() {
 		for _, id := range []uintptr{
-			idRemoteBack, idSectionAccess, idSectionService, idSectionFiles, idSectionAdvanced,
+			idRemoteBack, idSectionAccess, idSectionService, idSectionFiles, idSectionConfirm, idConfirmMode, idConfirmSeconds, idConfirmSave, idSectionAdvanced,
 			idSectionSSH, idSectionPassword, idRootInput, idPasswordInput, menuConfig,
 		} {
 			if installedControl(tray.panel.window, id) != 0 {
@@ -73,6 +73,23 @@ func TestInstalledServiceTrayUI(t *testing.T) {
 		sendMessage.Call(tray.panel.window, wmCommand, idRemoteBack, 0)
 		if tray.panel.layout.current != idSectionAccess {
 			t.Fatal("administrator cannot open settings")
+		}
+		p := &tray.panel
+		sendMessage.Call(p.window, wmCommand, idSectionConfirm, 0)
+		if p.layout.current != idSectionConfirm || p.confirmMode == 0 || p.confirmSeconds == 0 {
+			t.Fatal("administrator cannot open confirmation settings")
+		}
+		var hints [3]string
+		for _, mode := range []uintptr{0, 1, 2, 0} {
+			sendMessage.Call(p.confirmMode, cbSetCurSel, mode, 0)
+			sendMessage.Call(p.window, wmCommand, idConfirmMode|cbnSelChange<<16, p.confirmMode)
+			hints[mode] = controlText(p.confirmHint)
+			if enabled(p.confirmSeconds) != (mode != 0) || hints[mode] == "" {
+				t.Fatalf("mode %d: timeout enabled=%t, hint=%q", mode, enabled(p.confirmSeconds), hints[mode])
+			}
+		}
+		if hints[0] == hints[1] || hints[1] == hints[2] || hints[0] == hints[2] {
+			t.Fatalf("expected distinct hints for each mode, got %q", hints)
 		}
 		if !enabled(tray.panel.passwordInput) {
 			t.Fatal("administrator cannot configure the service password")

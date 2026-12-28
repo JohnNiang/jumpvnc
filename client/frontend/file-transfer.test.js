@@ -90,6 +90,18 @@ test('reset ignores an old upload result while a new session is downloading', as
   assert.equal(transfer.busy, false);
 });
 
+test('a denied upload keeps the failed filename without a raw error or retry', async () => {
+  const { $, calls, refreshed, transfer } = fixture();
+  const pending = transfer.start('UploadDialog', ['/'], '/');
+  calls[0].resolve({ count: 0, fileCount: 1, name: 'report.pdf', error: 'file-service-denied' });
+  await pending;
+  assert.equal($('transfer-message').textContent, '上传失败');
+  assert.equal($('transfer-name').textContent, 'report.pdf');
+  assert.equal($('transfer-error').hidden, true);
+  assert.equal($('retry-transfer').hidden, true);
+  assert.deepEqual(refreshed, []);
+});
+
 test('oversized uploads show the file and limit without retrying or refreshing the directory', async () => {
   for (const method of ['UploadDialog', 'UploadDrop']) {
     const { $, calls, refreshed, transfer } = fixture();

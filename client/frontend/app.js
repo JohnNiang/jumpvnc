@@ -21,6 +21,7 @@ import { desktopDisconnectMessage, desktopDisconnectState } from './windows-reco
 import { fileList } from './file-list.js';
 import { fileTransfers } from './file-transfer.js';
 import { initializeI18n, t } from './i18n.js';
+import { diagnose, renderDiagnosis, renderRows } from './svnc-diagnostics.js';
 import { errorText as errorMessage } from './backend-messages.js';
 import { autoReconnect, reconnectProfile } from './auto-reconnect.js';
 
@@ -65,10 +66,11 @@ window.mygo.on('desktop-foreground', active => {
 });
 
 let connected = false;
-const fileService = backgroundFiles(id => call('OpenFiles', id), showFileService);
+const fileService = backgroundFiles(call, showFileService);
 let connecting = false;
 let disconnecting = false;
 let savedProfile;
+let connectionTransport;
 let fromJumpServer = false;
 // A downloaded file supplies its own endpoint and host key. Keep clipboard sharing explicit.
 let fromJumpServerFile = false;
@@ -175,7 +177,7 @@ function showPanel(name) {
   showUploadMenu(null);
   filesPanel.hidden = name !== 'files';
   syncTabFiles();
-  if (name === 'files' && connected && fileService.ready) readDirectory(directory);
+  if (name === 'files' && !list.hasAttribute('aria-busy')) readDirectory(directory);
 }
 
 let qualityKey = '';
@@ -340,12 +342,81 @@ function status(message) {
   $('state-title').textContent = message;
 }
 
+function diagnosticMessage(id, value) {
+  const diagnosis = diagnose(connectionTransport, value);
+  renderDiagnosis($(id + '-details'), diagnosis, text => call('CopyDiagnostics', text));
+  return diagnosis?.message || value;
+}
+
+const diagnosisToggle = $('state-diagnosis-toggle');
+const diagnosisDetails = $('state-error-details');
+const diagnosisCopy = $('state-diagnosis-copy');
+let connectionDiagnosis;
+
+function expandDiagnosis(expanded) {
+  diagnosisToggle.setAttribute('aria-expanded', String(expanded));
+  diagnosisDetails.hidden = !expanded;
+}
+
+diagnosisToggle.addEventListener('click', () => expandDiagnosis(diagnosisDetails.hidden));
+diagnosisCopy.addEventListener('click', async () => {
+  const current = connectionDiagnosis;
+  if (!current) return;
+  try {
+    await call('CopyDiagnostics', current.text);
+    if (current !== connectionDiagnosis) return;
+    diagnosisCopy.querySelector('span').textContent = t('svnc.Copied');
+    diagnosisDetails.querySelector('p').hidden = true;
+  } catch {
+    if (current === connectionDiagnosis) diagnosisDetails.querySelector('p').hidden = false;
+  }
+});
+
+let confirmationTimer;
+let screenOnly = false;
+
+function stopConfirmation() {
+  clearInterval(confirmationTimer);
+  confirmationTimer = undefined;
+  $('confirmation-countdown').hidden = $('cancel-confirmation').hidden = true;
+}
+
+window.mygo.on('svnc-confirmation', value => {
+  if (!connecting || disconnecting || connectionTransport !== 'subsystem') return;
+  stopConfirmation();
+  if (value === 'control' || value === 'view') {
+    screenOnly = value === 'view';
+    status(t('viewer.status.connectingDesktop'));
+    return;
+  }
+  if (!['15', '30', '60'].includes(value)) return;
+  const until = Date.now() + Number(value) * 1000;
+  const update = () => {
+    const seconds = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+    $('confirmation-countdown').textContent = t('svnc.Countdown', { seconds });
+  };
+  status(t('svnc.Waiting'));
+  update();
+  confirmationTimer = setInterval(update, 500);
+  $('confirmation-countdown').hidden = $('cancel-confirmation').hidden = false;
+  $('cancel-reconnect').hidden = true;
+});
+$('cancel-confirmation').addEventListener('click', () => disconnect());
+
 function showConnectionError(message, detail = '') {
+  connectionDiagnosis = diagnose(connectionTransport, message);
+  $('connection-view').classList.toggle('svnc-error', !!connectionDiagnosis);
+  diagnosisToggle.hidden = !connectionDiagnosis;
+  expandDiagnosis(false);
+  renderRows(diagnosisDetails.querySelector('dl'), connectionDiagnosis);
+  diagnosisCopy.querySelector('span').textContent = t('svnc.CopyShort');
+  diagnosisDetails.querySelector('p').hidden = true;
+  if (connectionDiagnosis) status(connectionDiagnosis.title);
   $('connect-error').title = $('state-error').title = detail;
-  $('connect-error').textContent = message;
+  $('connect-error').textContent = connectionDiagnosis?.message || message;
   $('connect-error').hidden = !message;
-  $('state-error').textContent = message;
-  $('state-error').hidden = !message;
+  $('state-error').textContent = connectionDiagnosis?.hint ?? message;
+  $('state-error').hidden = !$('state-error').textContent;
 }
 
 function syncTabFiles() {
@@ -360,20 +431,22 @@ function syncControls() {
   $('connect').disabled = !profileReady || savingConnection || connecting || connected || disconnecting;
   $('connect').textContent = connecting ? t('common.connecting') : t('common.connect');
   $('state-actions').hidden = !profileReady || savingConnection || connecting || connected || disconnecting;
-  $('cancel-reconnect').hidden = !reconnect.active;
+  $('cancel-reconnect').hidden = !reconnect.active || !!confirmationTimer;
   $('cancel-reconnect').disabled = disconnecting;
   $('disconnect').hidden = !connected && !connecting;
   $('disconnect').disabled = disconnecting;
   $('refresh').disabled = !connected || !fileService.ready;
   syncFileActions();
   syncTabFiles();
-  $('clipboard-toggle').disabled = !connected;
+  $('clipboard-toggle').disabled = !connected || screenOnly;
   toolbar.setConnected(connected);
 }
 
 function syncFileActions() {
   const count = files.selected.length;
   const ready = files.ready || fileLocation?.permissions?.list === false;
+  // The proxy advertises permissions before it knows whether the asset accepts SFTP.
+  $('file-access').hidden = !ready || !fileLocation?.permissions;
   const actions = fileActions(fileLocation, connected && fileService.ready && ready && !transfers.busy, count);
   $('paste-confirm').disabled = !pendingPaste || !actions.upload;
   $('upload').disabled = !!pendingPaste || !actions.upload;
@@ -386,11 +459,18 @@ function syncFileActions() {
 }
 
 function showFileService(state, location) {
+  if (state === 'denied') {
+    listRequest++;
+    list.removeAttribute('aria-busy');
+    files.reset('');
+    cancelPaste();
+  }
   const service = $('file-service');
   const noList = location?.permissions?.list === false;
   const blocked = noList && !location.permissions.upload;
   service.hidden = fileService.ready && !blocked;
   service.classList.toggle('loading', state === 'loading');
+  $('file-service-advice').hidden = state !== 'denied' && !blocked;
   $('refresh').hidden = !fileService.ready || noList;
   $('download').hidden = noList;
   $('mkdir').hidden = noList;
@@ -405,7 +485,10 @@ function showFileService(state, location) {
       timeout: t('viewer.files.serviceTimeout'),
       failed: t('viewer.files.serviceFailed'),
     };
-    $('file-service-message').textContent = blocked ? messages.denied : messages[state];
+    const code = blocked || state === 'denied' ? 'SVNC-4001' : 'SVNC-4002';
+    const value = connectionTransport === 'subsystem' && state !== 'loading'
+      ? code : blocked ? messages.denied : messages[state];
+    $('file-service-message').textContent = diagnosticMessage('file-service-message', value);
   }
   fileLocation = location;
   updateFileLocation();
@@ -434,7 +517,7 @@ function applySavedServer(server) {
   serverName = server.name;
   document.title = serverName + ' · JumpVNC';
   setProfile(form, server.profile);
-  $('state-endpoint').textContent = desktopEndpoint(server.profile);
+  $('state-endpoint').textContent = fromJumpServer ? serverName : desktopEndpoint(server.profile);
 }
 
 async function saveProfile(profile, values) {
@@ -443,7 +526,7 @@ async function saveProfile(profile, values) {
 }
 
 function showConnectionForm() {
-  showConnectionError('');
+  $('connect-error').hidden = true;
   editingSnapshot = profileFromForm(form);
   syncControls();
   $('connection-dialog').showModal();
@@ -458,7 +541,7 @@ function cancelConnectionForm() {
 function promptDesktopCredentials(profile, fields, message = '') {
   const rejected = savedProfile.storedPassword && rejectedVNCRevision === (savedProfile.passwordRef || '');
   if (!message && fields.includes('vncPassword') && rejected) message = t('viewer.status.previousAuthFailed');
-  return promptCredentials(profile, fields, message, fromJumpServer || fromJumpServerFile ? null : saveProfile);
+  return promptCredentials(profile, fields, diagnosticMessage('credentials-message', message), fromJumpServer || fromJumpServerFile ? null : saveProfile);
 }
 
 async function connect({ reloadSaved = false } = {}) {
@@ -489,7 +572,9 @@ async function connect({ reloadSaved = false } = {}) {
       $('connection-dialog').close();
     }
     profile = connectionAttempt(form, savedProfile, rejectedVNCRevision);
-    $('state-endpoint').textContent = desktopEndpoint(profile);
+    // A one-time connection can use a different protocol than the saved profile.
+    connectionTransport = profile.transport;
+    $('state-endpoint').textContent = fromJumpServer ? serverName : desktopEndpoint(profile);
     showPanel(null);
     status(profile.transport === 'subsystem' ? t('viewer.status.connectingSvnc') : t('viewer.status.connectingVnc'));
     const missing = fromJumpServer ? [] : missingCredentials(profile);
@@ -543,13 +628,13 @@ function attachDesktop(profile, connection) {
   let desktopName = '';
   const updateEndpoint = () => {
     if (client !== rfb) return;
-    const endpoint = desktopEndpoint(profile);
+    const endpoint = fromJumpServer ? serverName : desktopEndpoint(profile);
     const host = profile.transport === 'forward' ? profile.vncHost || '127.0.0.1' : profile.host;
     const port = profile.transport === 'forward' ? profile.vncPort : profile.port;
     $('diag-endpoint').textContent = `${host.includes(':') && !host.startsWith('[') ? '[' + host + ']' : host}:${port}`;
     $('connection-endpoint').textContent = `${profile.jump ? profile.jump + ' → ' : ''}${endpoint}`;
     $('connection-backend').textContent = desktopName || t('viewer.status.awaitingDesktopName');
-    if (connected) syncSecureAttention($('send-secure-attention'), desktopName);
+    if (connected) syncSecureAttention($('send-secure-attention'), desktopName, screenOnly);
   };
   rfb.addEventListener('desktopname', ({ detail }) => {
     desktopName = detail.name;
@@ -560,7 +645,7 @@ function attachDesktop(profile, connection) {
   applyQuality(rfb, $('quality-profile').value, $('frame-rate').value);
   rfb.scaleViewport = true;
   rfb.addEventListener('clipboard', ({ detail }) => {
-    if (!current() || !connected) return;
+    if (!current() || !connected || screenOnly) return;
     if (clipboard) clipboard.receive(detail.text).catch(clipboardError);
     else $('clipboard-text').value = detail.text;
   });
@@ -571,16 +656,19 @@ function attachDesktop(profile, connection) {
     if (!current()) return;
     const reconnecting = reconnect.active;
     reconnect.stop();
-    rfb.viewOnly = false;
+    stopConfirmation();
+    screenOnly = screenOnly || !!connection.viewOnly;
+    rfb.viewOnly = screenOnly;
+    $('view-only-indicator').hidden = !screenOnly;
     screen.hidden = false;
     connecting = false;
     connected = true;
     updateEndpoint();
     $('connection-view').hidden = true;
     display.attach(rfb);
-    status(t('viewer.status.connected'));
+    status(t(screenOnly ? 'svnc.ViewOnly' : 'viewer.status.connected'));
     display.focus();
-    if (connection.files) fileService.connect(connection.id);
+    if (connection.files && !screenOnly) fileService.connect(connection.id);
     else syncControls();
     const previous = savedProfile;
     if (profile.identity && profile.identity !== previous.identity) {
@@ -593,6 +681,10 @@ function attachDesktop(profile, connection) {
         .catch(err => window.alert(t('viewer.status.identitySaveFailed', { message: errorMessage(err) })));
     }
     startPerformance(rfb, connection.id, profile.transport);
+    if (screenOnly) {
+      $('connection-endpoint').textContent += ' · ' + t('svnc.ViewOnly');
+      return;
+    }
     startClipboard(rfb, connection.id);
     setSoundDesktop(rfb);
     unlock.connect(connection.id, { transport: profile.transport, fromJumpServer, fromJumpServerFile, reconnecting });
@@ -600,7 +692,7 @@ function attachDesktop(profile, connection) {
   rfb.addEventListener('securityfailure', () => {
     if (!current()) return;
     if (savedProfile.storedPassword) rejectedVNCRevision = savedProfile.passwordRef || '';
-    disconnect(t('viewer.status.vncAuthFailed'));
+    disconnect(profile.transport === 'subsystem' ? 'SVNC-3003' : t('viewer.status.vncAuthFailed'));
   });
   rfb.addEventListener('credentialsrequired', async ({ detail }) => {
     if (!current()) return;
@@ -622,12 +714,19 @@ function attachDesktop(profile, connection) {
   rfb.addEventListener('disconnect', (event) => {
     if (!current()) return;
     const target = reconnect.active ? profile : reconnectProfile(profile, { connected, fromJumpServer, fromJumpServerFile });
+    if (!connected && profile.transport === 'subsystem') {
+      disconnect('SVNC-0000', '', { profile: target });
+      return;
+    }
     disconnect(desktopDisconnectMessage(connected, event.detail.clean, rfb.failureReason), rfb.failureReason, { profile: target });
   });
   rfb.addEventListener('connect', showDesktop, { once: true });
 }
 
 function resetDesktop(message = '', detail = '') {
+  stopConfirmation();
+  screenOnly = false;
+  $('view-only-indicator').hidden = true;
   toolbar.setConnected(false);
   syncSecureAttention($('send-secure-attention'));
   if (confirmDisconnect.open) confirmDisconnect.close('cancel');
@@ -679,8 +778,9 @@ async function disconnect(message = '', detail = '', { profile, timedOut, manual
   try {
     // A cancelled dial can still finish in Go. Close its bridge before
     // enabling manual connections, even if it has not attached to noVNC.
-    if (pending) await pending.catch(() => {});
-    const networkLost = await call('Disconnect');
+    const close = call('Disconnect');
+    if (pending) await Promise.allSettled([pending, close]);
+    const networkLost = await close;
     retry = profile && (networkLost || timedOut);
   } catch (err) {
     showConnectionError(errorMessage(err));
@@ -691,6 +791,7 @@ async function disconnect(message = '', detail = '', { profile, timedOut, manual
       showConnectionError('');
       reconnect.schedule(profile);
     } else {
+      connectionTransport = undefined;
       reconnect.stop();
     }
     syncControls();
@@ -714,7 +815,6 @@ function updateFileLocation() {
   $('breadcrumbs').hidden = directory === '/' || noList;
   const { access, label, note, limit } = fileLocationInfo(fileLocation, !!pendingPaste);
   $('file-location').dataset.access = access;
-  $('file-access').hidden = !label;
   $('file-access-label').textContent = label;
   $('file-location').title = noList ? '' : note;
   $('file-location-path').textContent = fileLocationPath(fileLocation, directory) ||
@@ -767,7 +867,7 @@ async function readDirectory(target) {
   files.reset(t('viewer.files.reading'), changedDirectory);
   syncFileActions();
   try {
-    const entries = await call('List', target);
+    const entries = await fileService.request('List', target);
     if (request === listRequest) files.show(entries, !pendingPaste && fileLocation?.permissions?.download !== false);
   } catch (err) {
     if (request === listRequest) files.reset(errorMessage(err), false);
@@ -776,7 +876,7 @@ async function readDirectory(target) {
   }
 }
 
-const transfers = fileTransfers($, call, formatSize, syncControls, target => {
+const transfers = fileTransfers($, fileService.request, formatSize, syncControls, target => {
   if (connected && directory === target) readDirectory(target);
 });
 window.mygo.on('transfer-progress', transfers.progress);
@@ -1030,11 +1130,12 @@ $('mkdir').addEventListener('click', () => {
 $('folder-dialog').addEventListener('close', async () => {
   if ($('folder-dialog').returnValue !== 'create' || $('mkdir').disabled) return;
   const target = directory;
+  const desktop = client;
   try {
-    await call('Mkdir', target, $('folder-name').value);
-    if (directory === target) readDirectory(target);
+    await fileService.request('Mkdir', target, $('folder-name').value);
+    if (client === desktop && directory === target) readDirectory(target);
   } catch (err) {
-    window.alert(errorMessage(err));
+    if (client === desktop && fileService.ready) window.alert(errorMessage(err));
   }
 });
 

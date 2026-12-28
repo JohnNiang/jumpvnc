@@ -127,12 +127,12 @@ func (p Profile) dialVerified(ctx context.Context, fingerprint *string) (*ssh.Cl
 		User: p.User, Auth: auth,
 		HostKeyCallback: func(host string, addr net.Addr, key ssh.PublicKey) error {
 			if err := verify(host, addr, key); err != nil {
-				return err
+				return p.connectionFailure("SVNC-2002", err)
 			}
 			if fingerprint != nil {
 				verified := ssh.FingerprintSHA256(key)
 				if *fingerprint != "" && *fingerprint != verified {
-					return errors.New("服务器身份已更改")
+					return p.connectionFailure("SVNC-2002", errors.New("服务器身份已更改"))
 				}
 				if *fingerprint == "" {
 					*fingerprint = verified
@@ -151,16 +151,27 @@ func (p Profile) dialVerified(ctx context.Context, fingerprint *string) (*ssh.Cl
 		raw, err = dialJump(ctx, p, address)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("连接 Agent: %w", err)
+		code := "SVNC-1001"
+		if p.Jump != "" {
+			code = "SVNC-1003"
+		}
+		return nil, p.connectionFailure(code, fmt.Errorf("连接 Agent: %w", err))
 	}
 	stop := context.AfterFunc(ctx, func() { raw.Close() })
 	conn, channels, requests, err := ssh.NewClientConn(raw, address, sshConfig)
 	if !stop() || err != nil {
 		raw.Close()
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("连接 Agent: %w", ctx.Err())
+			return nil, p.connectionFailure("SVNC-1002", fmt.Errorf("连接 Agent: %w", ctx.Err()))
 		}
-		return nil, fmt.Errorf("Agent SSH 握手: %w", err)
+		code := "SVNC-1004"
+		if strings.HasPrefix(err.Error(), "ssh: handshake failed: ssh: unable to authenticate,") {
+			code = "SVNC-2001"
+			if p.launchKey != nil {
+				code = "SVNC-2003"
+			}
+		}
+		return nil, p.connectionFailure(code, fmt.Errorf("Agent SSH 握手: %w", err))
 	}
 	return ssh.NewClient(conn, channels, requests), nil
 }

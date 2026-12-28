@@ -14,6 +14,7 @@ import (
 type Manager struct {
 	store          *libraryStore
 	viewer         *Viewer
+	managed        bool
 	window         *mygo.Window // The workspace and its tabs belong to the UI thread.
 	tabs           []*workspaceTab
 	selected       int
@@ -28,8 +29,6 @@ type Manager struct {
 	importsMu      sync.Mutex
 	pendingImports []string
 }
-
-func (*Manager) ViewerVersion() string { return mygo.App.Version() }
 
 func (m *Manager) Library() (Library, error)                   { return m.store.read() }
 func (*Manager) Defaults() Profile                             { return defaultProfile() }
@@ -52,12 +51,8 @@ func (m *Manager) ShowSelectionMenu(ctx context.Context, x, y int, deleteLabel s
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: deleteLabel, Click: func(*mygo.MenuItem, *mygo.Window) { chosen = true }},
 	})
-	mygo.RunOnMain(func() {
-		if m.tabBarVisible(win.IsFullScreen()) {
-			y += tabBarHeight
-		}
-		menu.PopupAt(win, x, y)
-	})
+	// The library now includes the title bar in its own viewport.
+	mygo.RunOnMain(func() { menu.PopupAt(win, x, y) })
 	return chosen
 }
 
@@ -172,7 +167,7 @@ func (v *Viewer) Reconnect(ctx context.Context, p Profile) (Connection, error) {
 		return Connection{}, errors.New("请从 JumpServer 重新连接")
 	}
 	p.TrustHost, p.TrustHostKey = "", ""
-	c, err := v.Connect(ctx, p)
+	c, err := v.connect(ctx, p)
 	if c.ID != "" {
 		if s, e := state.desktop.sessionByID(c.ID); e == nil && s.unlock != nil {
 			s.unlock.autoConsumed.Store(true)
@@ -181,16 +176,29 @@ func (v *Viewer) Reconnect(ctx context.Context, p Profile) (Connection, error) {
 	if isNetworkError(err) || errors.Is(err, io.EOF) {
 		return Connection{Retryable: true}, nil
 	}
-	return c, err
+	return c, viewerError(err)
 }
 
 func (v *Viewer) Connect(ctx context.Context, p Profile) (Connection, error) {
+	c, err := v.connect(ctx, p)
+	return c, viewerError(err)
+}
+
+var confirmationStatus = mygo.NewEvent[string]("svnc-confirmation")
+
+func (v *Viewer) connect(ctx context.Context, p Profile) (Connection, error) {
+	page := mygo.CallerPage(ctx)
+	notify := func(status string) {
+		if page != nil {
+			confirmationStatus.EmitPage(page, status)
+		}
+	}
 	state, err := v.caller(ctx)
 	if err != nil {
 		return Connection{}, err
 	}
 	if state.launch != nil {
-		c, err := state.desktop.Connect(state.launch.profile)
+		c, err := state.desktop.connect(state.launch.profile, notify)
 		if _, closed := v.caller(ctx); closed != nil {
 			state.desktop.Disconnect()
 			return Connection{}, closed
@@ -212,7 +220,7 @@ func (v *Viewer) Connect(ctx context.Context, p Profile) (Connection, error) {
 	if len(missing) != 0 {
 		return Connection{Auth: &AuthChallenge{Fields: missing, Message: "未找到保存的密码，请重新填写"}}, nil
 	}
-	connection, err := state.desktop.Connect(p)
+	connection, err := state.desktop.connect(p, notify)
 	if _, closed := v.caller(ctx); closed != nil {
 		state.desktop.Disconnect()
 		return Connection{}, closed
@@ -238,7 +246,10 @@ func (v *Viewer) Disconnect(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	networkLost := state.desktop.disconnect()
+	networkLost, code := state.desktop.finishSession()
+	if code != "" {
+		return false, errors.New(code)
+	}
 	return networkLost && state.launch == nil, nil
 }
 

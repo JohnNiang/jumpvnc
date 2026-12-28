@@ -168,8 +168,8 @@ func (v *Viewer) pasteSession(ctx context.Context, id string) (*session, error) 
 		return nil, errors.New("文件服务正在连接，请稍后再粘贴")
 	}
 	defer s.filesMu.Unlock()
-	if s.files == nil {
-		return nil, errors.New("文件传输不可用，桌面连接不受影响")
+	if err := s.fileAccessError(); err != nil {
+		return nil, err
 	}
 	p := s.fileLocation().Permissions
 	if p != nil && !p.Upload {
@@ -282,4 +282,27 @@ func (v *Viewer) PrepareClipboardText(ctx context.Context, id, text string, copy
 		ready = err == nil
 	})
 	return ready, err
+}
+
+// CopyDiagnostics only writes to the local clipboard, including after the
+// remote session has closed. It never needs a live desktop or a clipboard read.
+func (v *Viewer) CopyDiagnostics(ctx context.Context, text string) error {
+	if _, err := v.caller(ctx); err != nil {
+		return err
+	}
+	if len(text) == 0 || len(text) > 1024 || !utf8.ValidString(text) {
+		return errors.New("invalid diagnostic text")
+	}
+	var err error
+	mygo.RunOnMain(func() {
+		v.mu.RLock()
+		defer v.mu.RUnlock()
+		win := mygo.CallerWindow(ctx)
+		if v.front != mygo.CallerPage(ctx) || v.sessions[v.front] == nil || win == nil || !win.IsFocused() {
+			err = errors.New("inactive viewer")
+			return
+		}
+		err = mygo.Clipboard.Write(transfer.TextData(text))
+	})
+	return err
 }

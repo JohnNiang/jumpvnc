@@ -45,7 +45,7 @@ func (s windowsService) Execute(_ []string, commands <-chan svc.ChangeRequest, s
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		connections := &sshgateway.Connections{}
+		connections := &sshgateway.Connections{Confirm: confirmConsole}
 		listener, err := listenConnectionManager(ctx, connections)
 		if err != nil {
 			done <- err

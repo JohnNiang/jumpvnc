@@ -139,6 +139,11 @@ macOS 開啟對應晶片的 DMG，將 JumpVNC 拖入「應用程式」；Windows
 
 ### 升級與變更密碼
 
+JumpVNC Server 不會自動安裝更新，服務程序也不會主動連線檢查更新。
+
+- **Windows**：以滑鼠右鍵按一下 JumpVNC 系統匣圖示，選擇 **关于 → 检查更新**。正式版系統匣程式預設每天檢查一次，每位使用者都可在「关于」中關閉「自动检查更新」。
+- **Linux**：執行 `/opt/jumpvnc/bin/jumpvnc-server --check-update` 手動檢查。
+
 Windows 重新執行安裝程式，Linux 以原桌面使用者執行新套件中的 `bash install.sh`。升級會保留原有主機金鑰。
 
 - 如果已使用單一密碼，升級後繼續使用原密碼。

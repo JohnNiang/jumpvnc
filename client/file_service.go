@@ -14,12 +14,45 @@ type FileService struct {
 	Location *FileLocation `json:"location,omitempty"`
 }
 
+var errFileServiceDenied = errors.New("file-service-denied")
+
+// NEC accepts SFTP before opening the asset's subsystem. Its SFTP v3
+// response has no dedicated code for a rejected subsystem.
+// Match only that exact response, never a directory ACL or a transient failure.
+func proxyRejectedSFTP(err error) bool {
+	var status *sftp.StatusError
+	return errors.As(err, &status) && status.FxCode() == sftp.ErrSSHFxFailure &&
+		status.Error() == `sftp: "target rejected sftp subsystem" (SSH_FX_FAILURE)`
+}
+
+func (s *session) fileError(err error) error {
+	if !proxyRejectedSFTP(err) {
+		return err
+	}
+	s.filesMu.Lock()
+	// Keep the published client and location stable for in-flight operations.
+	s.fileService.State = "denied"
+	s.filesMu.Unlock()
+	return errFileServiceDenied
+}
+
+// Caller holds filesMu.
+func (s *session) fileAccessError() error {
+	if s.fileService.State == "denied" {
+		return errFileServiceDenied
+	}
+	if s.files == nil {
+		return errors.New("文件传输不可用，桌面连接不受影响")
+	}
+	return nil
+}
+
 // Called only after the desktop is connected. Publish a file client once per
 // desktop and remember an explicit denial so reopening the panel cannot retry it.
 func (s *session) openFiles(parent context.Context) FileService {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
-	if s.ssh == nil {
+	if s.ssh == nil || s.fileService.State == "denied" {
 		return FileService{State: "denied"}
 	}
 	if s.ctx.Err() != nil || parent.Err() != nil {

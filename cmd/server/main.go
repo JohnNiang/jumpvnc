@@ -31,6 +31,7 @@ func main() {
 	openPanel := flag.Bool("open-panel", false, "open the Windows service management window")
 	initializeService := flag.Bool("initialize-service", false, "initialize missing service credentials and configuration")
 	connectionInfo := flag.Bool("connection-info", false, "print JumpServer connection settings without starting the server")
+	checkUpdate := flag.Bool("check-update", false, "check for a newer Server release without starting the server")
 	flag.Parse()
 	ctx := context.Background()
 	if !*service {
@@ -41,7 +42,13 @@ func main() {
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("product", productName)
 	var err error
-	if *connectionInfo {
+	if *checkUpdate {
+		if *connectionInfo || *initializeService || *service || *manageService || *openPanel || *noTray {
+			err = fmt.Errorf("update check cannot be combined with other modes")
+		} else {
+			err = checkServerUpdate(ctx)
+		}
+	} else if *connectionInfo {
 		if *initializeService || *service || *manageService || *openPanel || *noTray {
 			err = fmt.Errorf("connection information cannot be combined with initialization or runtime modes")
 		} else {
@@ -66,7 +73,7 @@ func main() {
 	} else {
 		err = runAgent(ctx, *name, *noTray, log)
 	}
-	if err != nil && ctx.Err() == nil {
+	if err != nil && (*checkUpdate || ctx.Err() == nil) {
 		log.Error("agent.error", "error", err)
 		os.Exit(1)
 	}
@@ -121,6 +128,9 @@ func runWithBackend(ctx context.Context, name string, log *slog.Logger, ready fu
 		gateway.Connections = connections
 	}
 
+	if cfg.VNC.ConfirmationEnabled() && gateway.Connections.Confirm == nil {
+		return fmt.Errorf("连接确认仅支持 Windows 安装版服务")
+	}
 	listener, err := listenTCP(cfg.SSH.Listen)
 	if err != nil {
 		return fmt.Errorf("listen for SSH: %w", err)

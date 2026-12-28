@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pkg/sftp"
@@ -59,6 +60,87 @@ func TestListPermissionDenied(t *testing.T) {
 	s := uploadTestSession(t, handlers)
 	if _, err := s.list("/"); err == nil || err.Error() != "无权访问此目录" {
 		t.Fatalf("unexpected directory error: %v", err)
+	}
+}
+
+// NEC accepts the SSH subsystem and negotiates SFTP before contacting the asset.
+type proxyFiles struct {
+	sftp.FileLister
+	requests atomic.Int32
+	failure  error
+}
+
+func (p *proxyFiles) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	if p.requests.Add(1) == 1 {
+		return nil, p.failure
+	}
+	return p.FileLister.Filelist(r)
+}
+
+func (p *proxyFiles) Filecmd(*sftp.Request) error {
+	p.requests.Add(1)
+	return p.failure
+}
+
+func TestFileServiceProxyRejection(t *testing.T) {
+	for _, first := range []string{"list", "mkdir", "upload", "download", "batch download"} {
+		t.Run(first, func(t *testing.T) {
+			handlers := sftp.InMemHandler()
+			proxy := &proxyFiles{FileLister: handlers.FileList, failure: errors.New("target rejected sftp subsystem")}
+			handlers.FileList, handlers.FileCmd = proxy, proxy
+			s := uploadTestSession(t, handlers)
+			s.fileService = FileService{State: "ready", Location: parseFileLocation([]byte(`{"permissions":{"upload":true,"download":true}}`))}
+			d := &Desktop{current: s}
+			const denied = "file-service-denied"
+			switch first {
+			case "mkdir":
+				if err := d.Mkdir("/", "docs"); err == nil || err.Error() != denied {
+					t.Errorf("mkdir rejection: %v", err)
+				}
+			case "upload":
+				file := filepath.Join(t.TempDir(), "report.pdf")
+				if err := os.WriteFile(file, []byte("test"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				batch := &transferBatch{paths: []string{file}, destination: "/", upload: true}
+				result, err := s.runTransfer(t.Context(), batch, "", nil, func(Progress) {})
+				if err != nil || result.Error != denied || result.Name != "report.pdf" || result.RetryID != "" || s.retry != nil {
+					t.Errorf("upload rejection: %+v, %v", result, err)
+				}
+			case "download":
+				if _, err := d.Download(t.Context(), []string{"/report.pdf"}, "zh-CN"); err == nil || err.Error() != denied {
+					t.Errorf("download rejection: %v", err)
+				}
+			case "batch download":
+				batch := &transferBatch{paths: []string{"/a", "/b"}, destination: t.TempDir()}
+				result, err := s.runTransfer(t.Context(), batch, "", nil, func(Progress) {})
+				if err != nil || result.Error != denied || result.RetryID != "" {
+					t.Errorf("batch download rejection: %+v, %v", result, err)
+				}
+			}
+			for range 3 {
+				if _, err := d.List("/"); err == nil || err.Error() != denied {
+					t.Errorf("list rejection: %v", err)
+				}
+			}
+			if s.fileService.State != "denied" || proxy.requests.Load() != 1 {
+				t.Errorf("service=%s, target requests=%d", s.fileService.State, proxy.requests.Load())
+			}
+		})
+	}
+}
+
+func TestFileOperationFailureDoesNotDisableService(t *testing.T) {
+	for _, failure := range []error{sftp.ErrSSHFxPermissionDenied, errors.New("target timed out"), errors.New("not target rejected sftp subsystem")} {
+		handlers := sftp.InMemHandler()
+		handlers.FileList = &proxyFiles{FileLister: handlers.FileList, failure: failure}
+		d := &Desktop{current: uploadTestSession(t, handlers)}
+		if _, err := d.List("/"); err == nil {
+			t.Fatal("expected initial error")
+		}
+		if _, err := d.List("/"); err != nil {
+			t.Errorf("list after %v: %v", failure, err)
+		}
 	}
 }
 

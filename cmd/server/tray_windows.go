@@ -25,6 +25,7 @@ const (
 	wmRightButtonUp   = 0x0205
 	wmTrayIcon        = 0x8001
 	wmServiceUpdate   = 0x8002
+	wmReleaseChecked  = 0x8003
 	ninKeySelect      = 0x0401
 	uoiFlags          = 1
 	wsfVisible        = 1
@@ -48,6 +49,7 @@ const (
 	trayIconID        = 1
 	iconRetryTimer    = 1
 	servicePollTimer  = 2
+	updateCheckTimer  = 4
 )
 
 const (
@@ -60,6 +62,7 @@ const (
 	menuQuit
 	menuAdmin
 	menuConnections
+	menuAbout
 )
 
 var (
@@ -130,6 +133,7 @@ type windowsTray struct {
 	service        trayController
 	registration   *serviceRegistration
 	panel          managementWindow
+	updates        trayUpdates
 	connections    sshgateway.Connections
 	instance       uintptr
 	window         uintptr
@@ -213,6 +217,9 @@ func runWindowsTray(ctx context.Context, name string, registration *serviceRegis
 
 	notify := func() { postMessage.Call(tray.window, wmServiceUpdate, 0, 0) }
 	if registration != nil {
+		promptCtx, stopPrompts := context.WithCancel(ctx)
+		defer stopPrompts()
+		go watchConfirmation(promptCtx, tray.instance)
 		tray.service = newManagedService(ctx, windowsServiceBackend{}, notify)
 		setTimer.Call(tray.window, servicePollTimer, 1000, 0)
 		defer killTimer.Call(tray.window, servicePollTimer)
@@ -240,6 +247,8 @@ func runWindowsTray(ctx context.Context, name string, registration *serviceRegis
 	if registration == nil {
 		tray.service.start()
 	}
+	tray.initUpdates(ctx)
+	defer tray.stopUpdates()
 	tray.refreshIcon()
 	if openPanel {
 		tray.openPanel()
@@ -322,6 +331,11 @@ func (t *windowsTray) windowProc(hwnd uintptr, message uint32, wParam, lParam ui
 			t.refreshStatus()
 		}
 		return 0
+	case wmReleaseChecked:
+		if !t.closing {
+			t.finishUpdateCheck()
+		}
+		return 0
 	case wmTrayIcon:
 		if t.service != nil && !t.menuOpen && !t.closing {
 			event := uint16(lParam)
@@ -336,6 +350,10 @@ func (t *windowsTray) windowProc(hwnd uintptr, message uint32, wParam, lParam ui
 		}
 		return 0
 	case wmTimer:
+		if wParam == updateCheckTimer && !t.closing {
+			t.checkForUpdates(false)
+			return 0
+		}
 		if wParam == servicePollTimer && !t.closing {
 			t.service.update()
 			t.refreshStatus()
@@ -382,7 +400,11 @@ func (t *windowsTray) refreshIcon() {
 	data.flags = nifMessage | nifIcon | nifTip | nifShowTip
 	data.message = wmTrayIcon
 	data.icon = t.icon
-	copy(data.tip[:], windows.StringToUTF16(productName+" · "+t.status()))
+	tip := productName + " · " + t.status()
+	if t.updates.unread() {
+		tip += " · 有新版本 " + t.updates.Release.Version
+	}
+	copy(data.tip[:], windows.StringToUTF16(tip))
 	if !t.notify(nimModify, data) {
 		if !t.notify(nimAdd, data) {
 			setTimer.Call(t.window, iconRetryTimer, 2000, 0)
@@ -434,6 +456,11 @@ func (t *windowsTray) showMenu(x, y int32) {
 	add(0, "状态："+t.status(), false)
 	appendMenu.Call(menu, mfSeparator, 0, 0)
 	add(menuConnections, "远程连接", true)
+	about := "关于"
+	if t.updates.unread() {
+		about += " · 有新版本"
+	}
+	add(menuAbout, about, true)
 	if t.canConfigure() {
 		add(menuOpen, "打开管理窗口", true)
 		appendMenu.Call(menu, mfSeparator, 0, 0)
@@ -487,6 +514,9 @@ func (t *windowsTray) handleCommand(command, owner uintptr) {
 		return
 	case menuConnections, menuOpen:
 		t.openPanel()
+		return
+	case menuAbout:
+		t.openPanelPage(true)
 		return
 	case menuStart:
 		t.service.start()

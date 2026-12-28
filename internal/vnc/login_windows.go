@@ -338,3 +338,20 @@ func loginPasswordFrame(b []byte) ([]byte, error) {
 	binary.LittleEndian.PutUint16(msg, uint16((len(msg)-2)/2))
 	return msg, nil
 }
+
+// ConsolePresence reports only definite states. A failed WTS call must not
+// turn an unknown desktop into an unattended one.
+func ConsolePresence(session uint32) (interactive, known bool) {
+	if session == 0 || session == ^uint32(0) || windows.WTSGetActiveConsoleSessionId() != session {
+		return false, false
+	}
+	sid, err := consoleUser(session)
+	if err != nil {
+		return false, false
+	}
+	if sid == nil {
+		return false, windows.WTSGetActiveConsoleSessionId() == session
+	}
+	flag, ok := (windowsLogin{session: session}).lockState()
+	return flag == 1, ok && flag <= 1
+}

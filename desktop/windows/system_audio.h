@@ -5,6 +5,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+rfbBool svncScreenOnly(rfbClientPtr client);
 void svncAudioOffer(rfbClientPtr client, rfbBool offered);
 void svncAudioControl(rfbClientPtr client);
 void svncAudioForget(rfbClientPtr client);

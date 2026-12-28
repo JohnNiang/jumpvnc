@@ -139,6 +139,11 @@ macOS 打开对应芯片的 DMG，将 JumpVNC 拖入「应用程序」；Windows
 
 ### 升级与改密
 
+JumpVNC Server 不会自动安装更新，服务进程也不会主动联网检查更新。
+
+- **Windows**：右键点击 JumpVNC 托盘图标，选择 **关于 → 检查更新**。正式版托盘程序默认每天检查一次，每位用户都可在「关于」中关闭「自动检查更新」。
+- **Linux**：运行 `/opt/jumpvnc/bin/jumpvnc-server --check-update` 手动检查。
+
 Windows 重新运行安装程序，Linux 用原桌面用户运行新包中的 `bash install.sh`。升级会保留原有主机密钥。
 
 - 如果已使用单密码，升级后继续使用原密码。

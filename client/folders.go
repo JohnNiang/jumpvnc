@@ -75,6 +75,10 @@ func (b *transferBatch) plan(ctx context.Context, s *session, local *localFolder
 				continue
 			}
 			info, err = s.files.Lstat(source)
+			// A denied subsystem applies to the whole batch, not just this path.
+			if err != nil && proxyRejectedSFTP(err) {
+				return err
+			}
 			// The selected parent directory must never become a file target if
 			// the remote folder changes while the native dialog is open.
 			if b.folder && len(b.paths) == 1 {

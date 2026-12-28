@@ -25,7 +25,7 @@ button.danger { color: #bc4d4d; border-color: #ebdada; background: #fff; width: 
 button.danger:hover:enabled { background: #fff4f4; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 
-#control-center, #floating-toolbar, #disconnect-confirm, #credentials-dialog, #connection-dialog {
+#control-center, #floating-toolbar, #disconnect-confirm, #credentials-dialog, #connection-dialog, #connection-view.svnc-error {
   --accent: #117863;
   --muted: #59676a;
   --border: #dce3e2;
@@ -51,8 +51,8 @@ button.danger:hover:enabled { background: #fff4f4; }
 }
 :is(#control-center, #floating-toolbar) button:hover:enabled { background: var(--surface); }
 :is(#control-center, #floating-toolbar) button:enabled:active { background: var(--selected); }
-:is(#control-center, #floating-toolbar, #disconnect-confirm, #credentials-dialog, #connection-dialog) :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-:is(#control-center, #floating-toolbar) svg {
+:is(#control-center, #floating-toolbar, #disconnect-confirm, #credentials-dialog, #connection-dialog, #connection-view.svnc-error) :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+:is(#control-center, #floating-toolbar, #connection-view.svnc-error) svg {
   flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor;
   stroke-linejoin: round; stroke-linecap: round; stroke-width: 1.75;
 }
@@ -194,7 +194,7 @@ body:has(#floating-toolbar.pinned) #end-pan { top: 58px; }
 #unlock-quick:disabled { opacity: 1; cursor: progress; }
 #unlock-gear { order: 2; }
 #unlock-message { padding: 8px 12px; border-radius: 9px; line-height: 1.5; overflow-wrap: anywhere; }
-#connection-overlay {
+#view-only-indicator, #connection-overlay {
   position: absolute;
   right: 12px;
   bottom: 12px;
@@ -209,6 +209,7 @@ body:has(#floating-toolbar.pinned) #end-pan { top: 58px; }
   pointer-events: none;
   user-select: none;
 }
+#view-only-indicator { top: 12px; bottom: auto; font-family: inherit; font-size: 12px; font-weight: 500; }
 #connection-overlay small { font: inherit; font-weight: 500; color: rgb(255 255 255 / 82%); }
 #connection-view { position: absolute; inset: 0; display: grid; justify-items: center; align-items: safe center; overflow: auto; padding: 30px; background: #f3f4f6; }
 #connection-dialog { width: min(480px, calc(100vw - 48px)); }
@@ -217,8 +218,49 @@ body:has(#floating-toolbar.pinned) #end-pan { top: 58px; }
 .connection-state h2 { font-size: 18px; font-weight: 550; color: #626c79; }
 #state-endpoint { margin-top: 12px; color: #586572; overflow-wrap: anywhere; }
 #state-error { margin-top: 18px; line-height: 1.6; color: #a43f3f; overflow-wrap: anywhere; }
+.svnc-diagnostics { margin-block: 12px; font-size: 13px; line-height: 1.5; text-align: left; color: #43534f; }
+.svnc-diagnostics summary { color: #117863; cursor: pointer; padding-block: 4px; }
+.svnc-diagnostics dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; margin: 8px 0; padding: 12px 16px; border: 1px solid #dce3e2; border-radius: 8px; background: var(--panel); user-select: text; -webkit-user-select: text; }
+.svnc-diagnostics dd { margin: 0; color: #263531; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.svnc-diagnostics button { display: block; margin-inline: auto; white-space: normal; }
 #cancel-reconnect { margin-top: 22px; }
+#confirmation-countdown { margin: 8px 0 16px; font-size: 13px; color: #59676a; font-variant-numeric: tabular-nums; }
+#cancel-confirmation { min-height: 30px; padding: 0 12px; border-radius: 6px; font-size: 13px; color: #233132; }
+.connection-state:has(#cancel-confirmation:not([hidden])) h2 { color: #233132; font-size: 15px; font-weight: 600; }
 #state-actions { display: flex; justify-content: center; gap: 9px; margin-top: 22px; }
+.failure-icon, #reconnect svg { display: none; }
+#connection-view.svnc-error { background: var(--surface); padding: 16px; grid-template-columns: minmax(0, 1fr); }
+.svnc-error .connection-state { min-width: 0; width: min(100%, 394px); padding: 0; font-size: 13px; }
+#connection-view.svnc-error .failure-icon { display: block; width: 44px; height: 44px; margin: 0 auto 16px; color: var(--muted); }
+.svnc-error h2 { font-size: 15px; font-weight: 600; color: inherit; overflow-wrap: anywhere; }
+.svnc-error #state-endpoint { display: none; }
+.svnc-error #state-error { margin-top: 6px; color: var(--muted); line-height: 1.5; text-wrap: pretty; }
+.svnc-error #state-actions { margin-top: 20px; flex-wrap: wrap; gap: 8px; }
+.svnc-error button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px;
+  padding: 0 12px; font-weight: 500; border-color: var(--border); background: var(--panel);
+}
+.svnc-error #reconnect svg { display: block; }
+.svnc-error button.primary { background: var(--accent); border-color: var(--accent); color: var(--panel); }
+.svnc-error button.primary:hover { background: #0e6957; }
+.svnc-error button:active { filter: brightness(.94); }
+#state-diagnosis-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+#state-error-details {
+  margin: 20px auto 0; max-width: 350px; padding-top: 16px; border-top: 1px solid var(--border);
+  text-align: start; font-size: 12px; color: var(--muted); position: relative;
+}
+#state-error-details dl {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; margin: 0;
+  user-select: text; -webkit-user-select: text;
+}
+#state-error-details dd { margin: 0; color: #233132; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#state-error-details dd:first-of-type { font-weight: 600; padding-inline-end: 76px; }
+#state-diagnosis-copy {
+  position: absolute; top: 10px; inset-inline-end: 0; color: var(--accent);
+  background: transparent; border: 0; padding: 0 6px; gap: 4px;
+}
+#state-diagnosis-copy:hover { background: var(--selected); }
+#state-error-details p { margin-top: 8px; }
 .fields { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr); gap: 14px; }
 .identity-field > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin-top: 6px; }
 .wide { grid-column: 1 / -1; }
@@ -253,6 +295,7 @@ input::placeholder { color: #a0a7b0; }
 input[type="checkbox"], progress { accent-color: var(--accent); }
 summary { cursor: pointer; }
 #connect { padding: 8px 14px; }
+#connect-error, #credentials-message { white-space: pre-line; }
 #connect-error { margin-top: 14px; color: #ba5555; overflow-wrap: anywhere; line-height: 1.5; }
 
 .side-panel { position: relative; flex: none; width: min(350px, 100%); display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-left: 1px solid #dfe3e9; }
@@ -272,8 +315,14 @@ input[role="switch"]::before { content: ""; position: absolute; top: 2px; left: 
 input[role="switch"]:checked { background: var(--accent); border-color: var(--accent); }
 input[role="switch"]:checked::before { transform: translateX(13px); }
 #file-service { display: grid; justify-items: center; gap: 16px; padding: 64px 20px 20px; text-align: center; }
-#file-service:not([hidden]) ~ * { display: none; }
+#file-service:not([hidden]) ~ :not(.service-denied) { display: none; }
+#transfer-area.service-denied { margin-top: auto; }
 #file-service-message { color: #495667; font-size: 13px; line-height: 1.6; }
+#file-service:has(#file-service-advice:not([hidden])) { gap: 8px; padding-inline: 16px; }
+#file-service:has(#file-service-advice:not([hidden])) #file-service-message {
+  color: #233132; font-size: 15px; font-weight: 600; line-height: 1.45;
+}
+#file-service-advice { color: #59676a; font-size: 13px; line-height: 1.45; text-wrap: balance; }
 #file-service.loading::before {
   content: ""; width: 18px; height: 18px; border: 2px solid #dce8e4; border-top-color: var(--accent);
   border-radius: 50%; animation: file-loading .9s linear infinite;

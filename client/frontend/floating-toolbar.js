@@ -1,13 +1,13 @@
 import { t } from './i18n.js';
 
-export function syncSecureAttention(button, desktopName) {
+export function syncSecureAttention(button, desktopName, viewOnly = false) {
   // Older Windows servers included the capture backend in the RFB desktop name.
   button.hidden = ![
     'JumpVNC Server / LibVNCServer / Windows',
     'JumpVNC Server / LibVNCServer / Windows DXGI',
     'SuperVNC Server / LibVNCServer / Windows DXGI',
   ].includes(desktopName);
-  button.disabled = button.hidden;
+  button.disabled = button.hidden || viewOnly;
 }
 
 const gap = 8;

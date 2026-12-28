@@ -11,6 +11,8 @@ test('Ctrl+Alt+Del follows the remote Windows desktop across renames and reconne
   ]) {
     syncSecureAttention(button, name);
     assert.deepEqual(button, { hidden: false, disabled: false });
+    syncSecureAttention(button, name, true);
+    assert.deepEqual(button, { hidden: false, disabled: true });
   }
   for (const name of ['Linux X11', 'Linux Wayland', 'Linux Wayland Portal', 'Windows test']) {
     syncSecureAttention(button, 'JumpVNC Server / LibVNCServer / ' + name);

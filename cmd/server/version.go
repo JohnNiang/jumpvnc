@@ -9,6 +9,11 @@ import (
 // Go embeds a pseudo-version for builds between release tags.
 var pseudoVersionSuffix = regexp.MustCompile(`[-.][0-9]{14}-([0-9a-f]{12})$`)
 
+func currentServerVersion() string {
+	info, _ := debug.ReadBuildInfo()
+	return formatServerVersion(info)
+}
+
 func formatServerVersion(info *debug.BuildInfo) string {
 	if info == nil {
 		return "未知"

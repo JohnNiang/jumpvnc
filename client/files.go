@@ -140,7 +140,7 @@ func (s *session) list(directory string) ([]FileEntry, error) {
 		return nil, errors.New("无权访问此目录")
 	}
 	if err != nil {
-		return nil, err
+		return nil, s.fileError(err)
 	}
 	result := make([]FileEntry, 0, len(entries))
 	for _, info := range entries {
@@ -268,6 +268,7 @@ func (s *session) runTransfer(ctx context.Context, batch *transferBatch, retryID
 		}
 	}
 	fail := func(err error) (TransferResult, error) {
+		err = s.fileError(err)
 		result.Canceled = errors.Is(err, context.Canceled)
 		if !result.Canceled {
 			// Show the relative item name, never a native picker path.
@@ -277,7 +278,7 @@ func (s *session) runTransfer(ctx context.Context, batch *transferBatch, retryID
 			}
 			result.Error = err.Error()
 		}
-		if errors.Is(err, errSelectionChanged) {
+		if errors.Is(err, errSelectionChanged) || errors.Is(err, errFileServiceDenied) {
 			return result, nil
 		}
 		if limit, tooLarge := err.(uploadLimitError); tooLarge {

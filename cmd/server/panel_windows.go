@@ -47,6 +47,12 @@ const (
 	idSFTPMode        = 1024
 	idServerVersion   = 1025
 	idAccessPassword  = 1027
+	idUpdateVersion   = 1028
+	idCheckUpdate     = 1029
+	idAutomaticUpdate = 1030
+	idUpdateStatus    = 1031
+	idUpdateNotes     = 1032
+	idReleaseVersion  = 1033
 	esMultiline       = 0x0004
 	esWantReturn      = 0x1000
 	wsVScroll         = 0x00200000
@@ -54,6 +60,7 @@ const (
 	cbAddString       = 0x0143
 	cbGetCurSel       = 0x0147
 	cbSetCurSel       = 0x014e
+	cbnSelChange      = 1
 	enChange          = 0x0300
 	swHide            = 0
 	swRestore         = 9
@@ -77,6 +84,8 @@ var (
 )
 
 type managementWindow struct {
+	confirmMode, confirmSeconds, confirmSave, confirmHint           uintptr
+	confirmWaitHint                                                 uintptr
 	window, status, start, stop, restart, lastError, version        uintptr
 	sshListenInput, sshUserInput, sshSave, fingerprint              uintptr
 	accessInfo, accessUser, accessPassword, accessGrant, accessHint uintptr
@@ -92,9 +101,14 @@ type managementWindow struct {
 	classRegistered                                                 bool
 	layout                                                          panelLayout
 	remote                                                          remotePage
+	about                                                           aboutPage
 }
 
 func (t *windowsTray) openPanel() {
+	t.openPanelPage(false)
+}
+
+func (t *windowsTray) openPanelPage(about bool) {
 	if t.panel.window == 0 {
 		if err := t.createPanel(); err != nil {
 			showTrayError(t.window, "无法打开管理窗口", err)
@@ -103,14 +117,23 @@ func (t *windowsTray) openPanel() {
 	}
 	t.service.update()
 	t.updatePanel()
-	t.refreshPanelSettings(true)
-	t.showConnections(true)
-	showWindow.Call(t.panel.window, swRestore)
-	// The launcher can override the process's first ShowWindow call with SW_HIDE.
-	if visible, _, _ := isWindowVisible.Call(t.panel.window); visible == 0 {
-		showWindow.Call(t.panel.window, swRestore)
+	if about {
+		t.showAbout()
+	} else {
+		t.refreshPanelSettings(true)
+		t.showConnections(true)
+		t.refreshAbout()
 	}
-	setForegroundWindow.Call(t.panel.window)
+	showServerWindow(t.panel.window)
+}
+
+func showServerWindow(hwnd uintptr) {
+	showWindow.Call(hwnd, swRestore)
+	// The launcher can override the process's first ShowWindow call with SW_HIDE.
+	if visible, _, _ := isWindowVisible.Call(hwnd); visible == 0 {
+		showWindow.Call(hwnd, swRestore)
+	}
+	setForegroundWindow.Call(hwnd)
 }
 
 func (t *windowsTray) createPanel() error {
@@ -161,6 +184,9 @@ func (t *windowsTray) updatePanel() {
 	setControlEnabled(t.panel.restart, t.service.canStop())
 	setControlEnabled(t.panel.lastError, t.service.currentError() != nil || t.registration != nil)
 	canApply := t.canApplyPanelSettings()
+	if t.panel.confirmSave != 0 {
+		setControlEnabled(t.panel.confirmSave, canApply && t.panel.rootEnabled)
+	}
 	setControlEnabled(t.panel.sshSave, canApply && t.panel.rootEnabled)
 	if canApply {
 		t.panel.updateRootSave()
@@ -194,13 +220,20 @@ func (t *windowsTray) panelProc(hwnd uintptr, message uint32, wParam, lParam uin
 	case 0x0014: // WM_ERASEBKGND
 		t.panel.paintBackground(wParam)
 		return 1
+	case 0x0020: // WM_SETCURSOR
+		if wParam != 0 && (wParam == t.panel.about.version || wParam == t.panel.about.release) {
+			hand, _, _ := loadCursor.Call(0, 32649) // IDC_HAND
+			user32.NewProc("SetCursor").Call(hand)
+			return 1
+		}
 	case 0x0138, 0x0134: // WM_CTLCOLORSTATIC, WM_CTLCOLORLISTBOX
 		return t.panel.controlBrush(wParam, lParam)
+	case 0x0135: // WM_CTLCOLORBTN
+		if lParam == t.panel.about.automatic {
+			return t.panel.controlBrush(wParam, lParam)
+		}
 	case 0x002b: // WM_DRAWITEM
-		// Windows owns the DRAWITEMSTRUCT for the duration of this callback.
-		var item panelDrawItem
-		err := windows.ReadProcessMemory(windows.CurrentProcess(), lParam, (*byte)(unsafe.Pointer(&item)), unsafe.Sizeof(item), nil)
-		if err == nil && t.panel.drawItem(&item) {
+		if item, ok := readPanelDrawItem(lParam); ok && t.panel.drawItem(&item) {
 			return 1
 		}
 	case 0x0002: // WM_DESTROY
@@ -219,7 +252,8 @@ func (t *windowsTray) panelProc(hwnd uintptr, message uint32, wParam, lParam uin
 		command, notification := uintptr(uint16(wParam)), uint16(wParam>>16)
 		if !t.canConfigure() {
 			switch command {
-			case menuConnections, idRemoteList, idRemoteDisconnect, idRemoteAll, idCancel:
+			case menuConnections, idRemoteList, idRemoteDisconnect, idRemoteAll, idCancel,
+				menuAbout, idCheckUpdate, idAutomaticUpdate, idUpdateVersion, idReleaseVersion:
 			default:
 				return 0
 			}
@@ -232,8 +266,12 @@ func (t *windowsTray) panelProc(hwnd uintptr, message uint32, wParam, lParam uin
 			t.panel.updatePasswordSave()
 			return 0
 		}
-		if command == idSFTPMode && notification == 1 {
+		if command == idSFTPMode && notification == cbnSelChange {
 			t.panel.updateRootSave()
+			return 0
+		}
+		if command == idConfirmMode && notification == cbnSelChange && t.panel.confirmMode != 0 {
+			t.panel.updateConfirmation()
 			return 0
 		}
 		if t.panel.remote.visible && command == idRemoteList && notification == 1 {
@@ -246,9 +284,18 @@ func (t *windowsTray) panelProc(hwnd uintptr, message uint32, wParam, lParam uin
 		switch command {
 		case menuConnections:
 			t.showConnections(true)
+		case menuAbout:
+			t.showAbout()
+		case idCheckUpdate, idAutomaticUpdate, idUpdateVersion, idReleaseVersion:
+			if t.panel.layout.current == menuAbout {
+				t.handleUpdateCommand(command)
+			}
 		case idRemoteBack:
+			if t.panel.layout.current == menuAbout {
+				t.refreshPanelSettings(true)
+			}
 			t.showConnections(false)
-		case idSectionService, idSectionSSH, idSectionPassword, idSectionFiles, idSectionAccess, idSectionAdvanced:
+		case idSectionService, idSectionSSH, idSectionPassword, idSectionFiles, idSectionAccess, idSectionAdvanced, idSectionConfirm:
 			if !t.panel.remote.visible {
 				t.setPanelPage(command)
 			}
@@ -262,6 +309,8 @@ func (t *windowsTray) panelProc(hwnd uintptr, message uint32, wParam, lParam uin
 			if t.panel.rootEnabled {
 				t.browsePanelRoot()
 			}
+		case idConfirmSave:
+			t.saveConfirmation()
 		case idSSHSave:
 			t.savePanelSSH()
 		case idConnectionCopy, idAccessPassword:

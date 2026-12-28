@@ -53,6 +53,8 @@ type VNCCompatibility struct {
 }
 
 type VNC struct {
+	Confirmation          string           `yaml:"confirmation,omitempty"`
+	ConfirmSeconds        int              `yaml:"confirm_seconds,omitempty"`
 	Compatibility         VNCCompatibility `yaml:"compatibility"`
 	Engine                string           `yaml:"engine"`
 	Listen                string           `yaml:"listen"`
@@ -60,6 +62,17 @@ type VNC struct {
 	PasswordFile          string           `yaml:"password_file"`
 	ViewOnly              bool             `yaml:"view_only"`
 	StartupTimeoutSeconds int              `yaml:"startup_timeout_seconds"`
+}
+
+func (v VNC) ConfirmationEnabled() bool {
+	return v.Confirmation == "always" || v.Confirmation == "interactive"
+}
+
+func (v VNC) ConfirmationSeconds() int {
+	if v.ConfirmSeconds == 0 {
+		return 30
+	}
+	return v.ConfirmSeconds
 }
 
 func Load(name string) (Config, error) {
@@ -221,6 +234,20 @@ func samePath(a, b string) bool {
 }
 
 func (c Config) validate() error {
+	switch c.VNC.Confirmation {
+	case "", "never":
+	case "always", "interactive":
+		if c.VNC.Compatibility.Enabled || !c.SSH.AllowVNC || c.VNC.Engine != "libvncserver" {
+			return errors.New("连接确认需要内置桌面服务，请先关闭普通 VNC 兼容模式")
+		}
+	default:
+		return errors.New("invalid vnc.confirmation")
+	}
+	switch c.VNC.ConfirmSeconds {
+	case 0, 15, 30, 60:
+	default:
+		return errors.New("invalid vnc.confirm_seconds")
+	}
 	if _, _, err := net.SplitHostPort(c.SSH.Listen); err != nil {
 		return fmt.Errorf("ssh.listen: %w", err)
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"log"
 	"slices"
@@ -20,8 +21,21 @@ var toggleFiles = mygo.NewEvent[bool]("toggle-file-transfer")
 var desktopForeground = mygo.NewEvent[bool]("desktop-foreground")
 var desktopFullScreen = mygo.NewEvent[bool]("desktop-fullscreen")
 var viewerFileDrop = mygo.NewEvent[mygo.FileDropEvent]("viewer-file-drop")
-var libraryTitleBar = mygo.NewEvent[ui.TitleBar]("library-titlebar")
+var libraryTitleBar = mygo.NewEvent[libraryHeader]("library-titlebar")
 var libraryShown = mygo.NewEvent[bool]("library-shown")
+
+type libraryHeader struct {
+	Insets     ui.TitleBar
+	FullScreen bool
+	Tabs       []libraryTab
+}
+
+type libraryTab struct {
+	ID     string
+	Title  string
+	Online bool
+	Color  string
+}
 
 // Match the connection library's grid and monitor symbols.
 var (
@@ -37,6 +51,7 @@ func tabIcon(path string) *ui.SVG {
 }
 
 type workspaceTab struct {
+	id             string // Identifies this open tab, not the asset or its launch ticket.
 	serverID       string
 	title          string
 	view           *mygo.WebView
@@ -63,6 +78,7 @@ func (m *Manager) showWindow() {
 	win.OnClose(m.confirmWindowClose)
 	fullScreenChanged := func() {
 		desktopFullScreen.Emit(win, win.IsFullScreen())
+		m.syncLibraryBar()
 		win.Invalidate()
 	}
 	win.OnEnterFullScreen(fullScreenChanged)
@@ -74,7 +90,7 @@ func (m *Manager) showWindow() {
 		}
 		// MyGo reports both native and WebView drops relative to the window.
 		drop := *event
-		if m.tabBarVisible(win.IsFullScreen()) {
+		if m.nativeTabBarVisible(win.IsFullScreen()) {
 			drop.Y -= tabBarHeight
 			if drop.Y < 0 {
 				return
@@ -183,7 +199,7 @@ func (m *Manager) SetTabLabels(ctx context.Context, library, close, network, fil
 		if len(m.tabs) > 0 && m.tabs[0].view.Page() == mygo.CallerPage(ctx) {
 			m.libraryLabel, m.closeLabel, m.networkLabel = library, close, network
 			m.filesLabel = files
-			libraryTitleBar.EmitPage(m.tabs[0].view.Page(), m.libraryBar)
+			m.syncLibraryBar()
 			m.window.Invalidate()
 		}
 	})
@@ -193,7 +209,12 @@ func (m *Manager) ToggleFullScreen(ctx context.Context) {
 	page := mygo.CallerPage(ctx)
 	mygo.RunOnMain(func() {
 		// A pending IPC request may arrive after the user switched or closed tabs.
-		if tab := m.selectedDesktop(); tab != nil && ctx.Err() == nil && page == tab.view.Page() {
+		if ctx.Err() != nil || len(m.tabs) == 0 || page != m.tabs[m.selected].view.Page() {
+			return
+		}
+		if m.selected == 0 {
+			m.window.SetFullScreen(false)
+		} else if m.selectedDesktop() != nil {
 			m.window.ToggleFullScreen()
 		}
 	})
@@ -211,6 +232,7 @@ func (m *Manager) SetTabSignal(ctx context.Context, online bool, signal int) {
 			}
 			if tab.online != online || tab.signal != signal {
 				tab.online, tab.signal = online, signal
+				m.syncLibraryBar()
 				m.window.Invalidate()
 			}
 			return
@@ -277,7 +299,7 @@ func (m *Manager) openViewerTab(server Server, launch *jumpServerLaunch) error {
 		view.Destroy()
 		return err
 	}
-	m.tabs = append(m.tabs, &workspaceTab{serverID: server.ID, title: server.Name, view: view})
+	m.tabs = append(m.tabs, &workspaceTab{id: rand.Text(), serverID: server.ID, title: server.Name, view: view})
 	m.selected = len(m.tabs) - 1
 	m.window.Invalidate()
 	return nil
@@ -306,7 +328,67 @@ func (m *Manager) closeTab(i int) {
 		m.selected--
 	}
 	view.Destroy()
+	m.syncLibraryBar()
 	m.window.Invalidate()
+}
+
+func (tab *workspaceTab) signalColor() string {
+	if !tab.online {
+		return "#59676a"
+	}
+	switch tab.signal {
+	case 1:
+		return "#b23d38"
+	case 2:
+		return "#90651e"
+	default:
+		return "#117863"
+	}
+}
+
+// The library owns its whole title bar so its search field and the open
+// desktops share a row. Desktop pages keep the native tab strip.
+func (m *Manager) syncLibraryBar() {
+	if len(m.tabs) == 0 || m.selected != 0 {
+		return
+	}
+	libraryTitleBar.EmitPage(m.tabs[0].view.Page(), m.libraryHeader(m.window.IsFullScreen()))
+}
+
+func (m *Manager) libraryHeader(fullScreen bool) libraryHeader {
+	header := libraryHeader{Insets: m.libraryBar, FullScreen: fullScreen, Tabs: make([]libraryTab, 0, len(m.tabs)-1)}
+	for _, tab := range m.tabs[1:] {
+		header.Tabs = append(header.Tabs, libraryTab{
+			ID: tab.id, Title: tab.title, Online: tab.online, Color: tab.signalColor(),
+		})
+	}
+	return header
+}
+
+func (m *Manager) LibraryTabAction(ctx context.Context, id, action string, x float32) {
+	page := mygo.CallerPage(ctx)
+	mygo.RunOnMain(func() {
+		if ctx.Err() != nil || len(m.tabs) == 0 || m.selected != 0 || m.tabs[0].view.Page() != page {
+			return
+		}
+		// A dialog or another close may have changed the tab order during IPC.
+		for i, tab := range m.tabs {
+			if i == 0 || tab.id != id {
+				continue
+			}
+			switch action {
+			case "close":
+				m.closeTab(i)
+			case "select", "network":
+				m.selected = i
+				if action == "network" && tab.online {
+					networkStatus.EmitPage(tab.view.Page(), x)
+				}
+				m.window.Invalidate()
+			}
+			return
+		}
+	})
 }
 
 func (m *Manager) drawTab(c *ui.Context, tabs ui.TabsParts, i int, item *workspaceTab) bool {
@@ -335,17 +417,7 @@ func (m *Manager) drawTab(c *ui.Context, tabs ui.TabsParts, i int, item *workspa
 			if icon.Hovered() || icon.FocusVisible() {
 				icon.Background(ui.Hex("#e5f0ee"))
 			}
-			color := ink
-			if item.online {
-				color = primary
-				switch item.signal {
-				case 1:
-					color = ui.Hex("#b23d38")
-				case 2:
-					color = ui.Hex("#90651e")
-				}
-			}
-			icon.Children(func() { ui.Icon(c, desktopIcon).Width(16).Height(16).TextColor(color) })
+			icon.Children(func() { ui.Icon(c, desktopIcon).Width(16).Height(16).TextColor(ui.Hex(item.signalColor())) })
 			if icon.Clicked() {
 				m.selected = i
 				bounds := icon.Bounds()
@@ -459,12 +531,8 @@ func (m *Manager) selectedDesktop() *workspaceTab {
 	return m.tabs[m.selected]
 }
 
-func (m *Manager) tabBarVisible(fullScreen bool) bool {
-	if fullScreen {
-		// Keep a native exit action available on the library and offline pages.
-		return m.selectedDesktop() == nil
-	}
-	return len(m.tabs) > 1
+func (m *Manager) nativeTabBarVisible(fullScreen bool) bool {
+	return m.selected > 0 && (!fullScreen || m.selectedDesktop() == nil)
 }
 
 func (m *Manager) setFront(page *mygo.Page) {
@@ -483,6 +551,7 @@ func (m *Manager) setFront(page *mygo.Page) {
 		return
 	}
 	if m.selected == 0 {
+		m.syncLibraryBar()
 		libraryShown.EmitPage(page, true)
 	} else {
 		desktopForeground.EmitPage(page, true)
@@ -496,13 +565,12 @@ func (m *Manager) drawWorkspace(c *ui.Context) {
 	ui.Column(c).Fill().AlignItems(ui.Stretch).Children(func() {
 		bar := c.TitleBar()
 		fullScreen := m.window.IsFullScreen()
-		if m.tabBarVisible(fullScreen) {
+		if m.nativeTabBarVisible(fullScreen) {
 			m.drawTabBar(c, bar, fullScreen)
-			bar = ui.TitleBar{}
 		}
 		if m.libraryBar != bar {
 			m.libraryBar = bar
-			libraryTitleBar.EmitPage(m.tabs[0].view.Page(), bar)
+			m.syncLibraryBar()
 		}
 		current := m.tabs[m.selected].view
 		m.setFront(current.Page())

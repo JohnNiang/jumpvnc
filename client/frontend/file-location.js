@@ -1,6 +1,7 @@
 import { t } from './i18n.js';
+import { isFileServiceDenied } from './backend-messages.js';
 
-export function backgroundFiles(open, changed) {
+export function backgroundFiles(call, changed) {
   let session;
 
   async function load(current) {
@@ -8,13 +9,21 @@ export function backgroundFiles(open, changed) {
     changed(current.state);
     let result;
     try {
-      result = await open(current.id);
+      result = await call('OpenFiles', current.id);
     } catch {
       result = { state: 'failed' };
     }
     if (session !== current) return;
     current.state = result.state;
     changed(result.state, result.location);
+  }
+
+  // A proxy may not open the target subsystem until the first file operation.
+  // Transfers return a batch result, whereas List and Mkdir reject the call.
+  function checkDenial(current, error) {
+    if (current !== session || current?.state !== 'ready' || !isFileServiceDenied(error)) return;
+    current.state = 'denied';
+    changed(current.state);
   }
 
   return {
@@ -26,6 +35,17 @@ export function backgroundFiles(open, changed) {
     },
     retry() {
       if (session?.state === 'failed' || session?.state === 'timeout') return load(session);
+    },
+    async request(method, ...args) {
+      const current = session;
+      try {
+        const result = await call(method, ...args);
+        checkDenial(current, result?.error);
+        return result;
+      } catch (error) {
+        checkDenial(current, error);
+        throw error;
+      }
     },
     reset() { session = undefined; },
   };

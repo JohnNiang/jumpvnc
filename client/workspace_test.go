@@ -39,31 +39,53 @@ func TestViewerContextMenuKeepsOnlyTextEditing(t *testing.T) {
 	}
 }
 
-func TestTabBarAfterLastDesktopCloses(t *testing.T) {
-	m := Manager{tabs: []*workspaceTab{{}, {serverID: "desktop"}}}
-	if !m.tabBarVisible(false) {
-		t.Fatal("desktop window must show its tabs")
+func TestLibraryOwnsSingleTitleBar(t *testing.T) {
+	m := Manager{tabs: []*workspaceTab{{}, {serverID: "desktop"}}, selected: 1}
+	if !m.nativeTabBarVisible(false) {
+		t.Fatal("a selected desktop must show its native tabs")
+	}
+	m.selected = 0
+	if m.nativeTabBarVisible(false) || m.nativeTabBarVisible(true) {
+		t.Fatal("the native tabs would add a second row above the library")
 	}
 	m.tabs = m.tabs[:1]
-	if !m.tabBarVisible(true) || m.tabBarVisible(false) {
-		t.Fatal("the library alone needs the tab bar only to exit full screen")
+	if m.nativeTabBarVisible(true) || m.nativeTabBarVisible(false) {
+		t.Fatal("the library must keep its own title bar after closing the last tab")
 	}
 }
 
 func TestFullScreenUsesToolbarOnlyOnConnectedDesktop(t *testing.T) {
 	desktop := &workspaceTab{online: true}
 	m := Manager{tabs: []*workspaceTab{{}, desktop}, selected: 1}
-	if m.tabBarVisible(true) || !m.tabBarVisible(false) {
+	if m.nativeTabBarVisible(true) || !m.nativeTabBarVisible(false) {
 		t.Fatal("connected desktop should hide the tab bar only in full screen")
 	}
 	desktop.online = false
-	if !m.tabBarVisible(true) {
+	if !m.nativeTabBarVisible(true) {
 		t.Fatal("disconnecting should restore the native full-screen exit")
 	}
-	desktop.online = true
-	m.selected = 0
-	if !m.tabBarVisible(true) {
-		t.Fatal("a background desktop must not hide the library's full-screen exit")
+}
+
+func TestLibraryHeaderFollowsOpenDesktops(t *testing.T) {
+	one := &workspaceTab{id: "first", serverID: "asset", title: "Desktop", online: true, signal: 3}
+	two := &workspaceTab{id: "second", title: "Desktop"}
+	m := Manager{tabs: []*workspaceTab{{}, one, two}, libraryBar: ui.TitleBar{Left: 74, Right: 8}}
+	header := m.libraryHeader(false)
+	if header.Insets != m.libraryBar || header.FullScreen || len(header.Tabs) != 2 {
+		t.Fatalf("unexpected library header: %+v", header)
+	}
+	if header.Tabs[0].ID != one.id || header.Tabs[1].ID != two.id || !header.Tabs[0].Online || header.Tabs[1].Online {
+		t.Fatalf("identical titles lost their tab identities: %+v", header.Tabs)
+	}
+	two.online, two.signal = true, 1
+	m.tabs = []*workspaceTab{{}, two}
+	header = m.libraryHeader(true)
+	if !header.FullScreen || len(header.Tabs) != 1 || header.Tabs[0].ID != two.id || header.Tabs[0].Color != "#b23d38" {
+		t.Fatalf("stale tabs or signal in full screen: %+v", header)
+	}
+	m.tabs = m.tabs[:1]
+	if len(m.libraryHeader(false).Tabs) != 0 {
+		t.Fatal("the library must hide its tabs after the last desktop closes")
 	}
 }
 

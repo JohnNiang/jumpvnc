@@ -70,6 +70,19 @@ extern "C" void svncAppendCapture(rfbClientPtr client, int status) {
 static std::map<WORD, unsigned> keyOwners;
 static unsigned buttonOwners[3]{};
 static unsigned clientCount = 0;
+static bool confirmationEnabled = false;
+
+// The tray runs on the captured desktop. Pause existing remote controllers
+// while a local decision is pending, including synthetic keyboard shortcuts.
+static bool prompting() {
+    if (!confirmationEnabled)
+        return false;
+    HANDLE event = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\JumpVNC-Confirming");
+    if (!event)
+        return GetLastError() != ERROR_FILE_NOT_FOUND;
+    CloseHandle(event);
+    return true;
+}
 static DWORD consoleAgentPid = 0;
 static HANDLE sasRequest = nullptr;
 // Capture and keyboard callbacks run on the same RFB event-loop thread.
@@ -98,7 +111,7 @@ static void logSasCapture(const char *phase) {
 static int originX, originY;
 static bool inputAllowed(rfbClientPtr cl, const char *kind) {
     const bool active = onActiveDesktop();
-    if (desktopAvailable && !viewOnly && !cl->viewOnly && cl->clientData && active)
+    if (desktopAvailable && !viewOnly && !cl->viewOnly && cl->clientData && active && !prompting())
         return true;
     static ULONGLONG nextLog = 0;
     if (GetTickCount64() >= nextLog) {
@@ -286,12 +299,20 @@ static bool fromConsoleAgent(rfbClientPtr cl) {
     }
     return false;
 }
+extern "C" rfbBool svncScreenOnly(rfbClientPtr cl) {
+    return confirmationEnabled && cl->viewOnly;
+}
 static enum rfbNewClientAction connected(rfbClientPtr cl) {
     if (clientCount >= 16 || (consoleCapture && !fromConsoleAgent(cl)))
         return RFB_CLIENT_REFUSE;
+    // This byte precedes the RFB client version on the local socket only.
+    char access = 'C';
+    if (confirmationEnabled && (!consoleCapture || rfbReadExact(cl, &access, 1) <= 0 ||
+                                (access != 'C' && access != 'V')))
+        return RFB_CLIENT_REFUSE;
     cl->clientData = new ClientInput();
     cl->clientGoneHook = disconnected;
-    cl->viewOnly = viewOnly ? TRUE : FALSE;
+    cl->viewOnly = (viewOnly || access == 'V') ? TRUE : FALSE;
     ++clientCount;
     return RFB_CLIENT_ACCEPT;
 }
@@ -593,6 +614,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     FILE *statusLog = consoleCapture ? stderr : stdout;
     viewOnly = options.viewOnly;
+    confirmationEnabled = options.confirm;
     std::string password;
     if (!readPassword(options.passwordFile, password)) {
         fprintf(stderr, "Password file must contain 1-8 printable ASCII bytes and an optional newline.\n");
@@ -703,9 +725,15 @@ int wmain(int argc, wchar_t **argv) {
             DispatchMessageW(&message);
         }
         ULONGLONG now = GetTickCount64();
+        // Release keys/buttons held when the prompt opened. Their remote
+        // key-up events would otherwise be discarded until a decision.
+        const bool releaseHeld = confirmationEnabled &&
+            (!keyOwners.empty() || buttonOwners[0] || buttonOwners[1] || buttonOwners[2]) && prompting();
         auto handshakes = rfbGetClientIterator(s);
         while (auto cl = rfbClientIteratorNext(handshakes)) {
             auto state = static_cast<ClientInput *>(cl->clientData);
+            if (releaseHeld && state && (!state->keys.empty() || state->buttons))
+                releaseKeys(cl);
             if (state && cl->state != rfbClientRec::RFB_NORMAL && now - state->created > 10000)
                 rfbCloseClient(cl);
         }

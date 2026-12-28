@@ -240,3 +240,24 @@ func UpgradeInstalledAuth(original []byte, passwordFile string) ([]byte, error) 
 	cfg.VNC.PasswordFile = ""
 	return checkedSettingsEdit(doc, cfg)
 }
+
+func WithConfirmation(original []byte, mode string, seconds int) ([]byte, error) {
+	before, err := decodeSettings(bytes.NewReader(original))
+	if err != nil {
+		return nil, err
+	}
+	doc, err := yamlSettings(original)
+	if err != nil {
+		return nil, err
+	}
+	v, err := yamlSettingsSection(doc.Content[0], "vnc", before.VNC)
+	if err != nil {
+		return nil, err
+	}
+	setStringSetting(v, "confirmation", mode)
+	if err := yamlField(v, "confirm_seconds").Encode(seconds); err != nil {
+		return nil, err
+	}
+	before.VNC.Confirmation, before.VNC.ConfirmSeconds = mode, seconds
+	return checkedSettingsEdit(doc, before)
+}

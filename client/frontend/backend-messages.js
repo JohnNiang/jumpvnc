@@ -1,4 +1,8 @@
-import { getLocale } from './i18n.js';
+import { getLocale, t } from './i18n.js';
+
+export function isFileServiceDenied(error) {
+  return (error?.message ?? error) === 'file-service-denied';
+}
 
 // The Go desktop process returns user-facing errors in Chinese. Keep the
 // original messages stable at the bridge boundary and translate them here so
@@ -174,6 +178,7 @@ function translateWrapped(text) {
 }
 
 export function localizeBackendMessage(message) {
+  if (isFileServiceDenied(message)) return t('viewer.files.serviceDenied');
   const text = message == null ? '' : String(message);
   if (!text || getLocale() === 'zh-CN') return text;
   return translateWrapped(text);

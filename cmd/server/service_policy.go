@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 
 	"github.com/jumpserver/jumpvnc/internal/config"
+	"github.com/jumpserver/jumpvnc/internal/sshgateway"
 )
 
 // A service may expose an explicitly scoped file directory. Its account's
@@ -19,4 +20,20 @@ func validateServiceBackend(cfg config.Config) error {
 		return fmt.Errorf("service SFTP requires an explicit root directory outside the service account's HOME")
 	}
 	return nil
+}
+
+// An empty decision requires the person at the console to answer.
+func consoleDecision(mode string, active, known bool) sshgateway.Decision {
+	switch mode {
+	case "", "never":
+		return sshgateway.Control
+	case "always", "interactive":
+		if known && active {
+			return ""
+		}
+		if known && mode == "interactive" {
+			return sshgateway.Control
+		}
+	}
+	return sshgateway.Unavailable
 }

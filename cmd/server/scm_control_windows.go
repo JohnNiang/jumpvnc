@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"runtime/debug"
 	"strings"
 	"time"
 
@@ -32,8 +31,7 @@ type serviceRegistration struct{ executable, configPath, runUser string }
 
 func (t *windowsTray) serverVersion() string {
 	if t.registration == nil {
-		info, _ := debug.ReadBuildInfo()
-		return formatServerVersion(info)
+		return currentServerVersion()
 	}
 	if !filepath.IsAbs(t.registration.executable) {
 		return "未知"

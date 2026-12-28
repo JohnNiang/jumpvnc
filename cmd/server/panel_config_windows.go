@@ -44,6 +44,11 @@ func (t *windowsTray) refreshPanelSettings(keepDraft bool) {
 		setControlText(p.rootLabel, "根目录")
 		hint := "请打开 YAML 配置检查文件内容。"
 		setControlText(p.rootHint, hint)
+		if p.confirmMode != 0 {
+			setControlText(p.confirmHint, "无法读取配置文件。请检查 YAML 配置。")
+			setControlText(p.confirmWaitHint, "")
+			setControlEnabled(p.confirmSeconds, false)
+		}
 		setControlText(p.passwordHint, hint)
 		setControlText(p.accessInfo, hint)
 		setControlText(p.accessUser, "")
@@ -61,6 +66,11 @@ func (t *windowsTray) refreshPanelSettings(keepDraft bool) {
 		}
 		t.refreshPanelHostKey(cfg)
 		p.rootEnabled = true
+		if p.confirmMode != 0 {
+			sendMessage.Call(p.confirmMode, cbSetCurSel, map[string]uintptr{"always": 1, "interactive": 2}[cfg.VNC.Confirmation], 0)
+			sendMessage.Call(p.confirmSeconds, cbSetCurSel, map[int]uintptr{0: 1, 15: 0, 30: 1, 60: 2}[cfg.VNC.ConfirmSeconds], 0)
+			p.updateConfirmation()
+		}
 		p.savedMode = cfg.SFTP.Mode
 		sendMessage.Call(p.sftpMode, cbSetCurSel, uintptr(sftpModeIndex(cfg.SFTP.Mode)), 0)
 		p.savedRoot = cfg.SFTP.Root
@@ -71,6 +81,10 @@ func (t *windowsTray) refreshPanelSettings(keepDraft bool) {
 			setControlText(p.rootInput, p.savedRoot)
 		}
 		setControlText(p.rootHint, "")
+	}
+	if p.confirmMode != 0 {
+		setControlEnabled(p.confirmMode, err == nil)
+		setControlEnabled(p.confirmSave, err == nil && t.canApplyPanelSettings())
 	}
 	setControlEnabled(p.accessPassword, err == nil && connectionPasswordFile(t.configPath, cfg) != "")
 	setControlEnabled(p.rootInput, p.rootEnabled)
@@ -307,4 +321,43 @@ func (t *windowsTray) browsePanelRoot() {
 		return
 	}
 	setControlText(t.panel.rootInput, windows.UTF16ToString(path[:]))
+}
+
+func (p *managementWindow) updateConfirmation() {
+	i, _, _ := sendMessage.Call(p.confirmMode, cbGetCurSel, 0, 0)
+	hints := []string{
+		"通过身份验证后可直接连接，无需本机用户确认。",
+		"每次连接都需本机用户确认。锁屏或未登录时拒绝连接。",
+		"桌面解锁时需本机用户确认。锁屏或未登录时可直接连接。",
+	}
+	if i < uintptr(len(hints)) {
+		setControlText(p.confirmHint, hints[i])
+		waitHint := "超过等待时间未响应，自动拒绝本次连接。"
+		if i == 0 {
+			waitHint = "仅在需要本机确认时生效。"
+		}
+		setControlText(p.confirmWaitHint, waitHint)
+		setControlEnabled(p.confirmSeconds, i != 0)
+	}
+}
+
+func (t *windowsTray) saveConfirmation() {
+	p := &t.panel
+	if !t.canApplyPanelSettings() || !p.rootEnabled || p.confirmMode == 0 {
+		return
+	}
+	i, _, _ := sendMessage.Call(p.confirmMode, cbGetCurSel, 0, 0)
+	j, _, _ := sendMessage.Call(p.confirmSeconds, cbGetCurSel, 0, 0)
+	if i > 2 || j > 2 {
+		return
+	}
+	err := updateProtectedFile(t.configPath, func(original []byte) ([]byte, error) {
+		return config.WithConfirmation(original, []string{"never", "always", "interactive"}[i], []int{15, 30, 60}[j])
+	})
+	if err != nil {
+		showTrayError(p.window, "无法保存连接确认设置", err)
+		return
+	}
+	t.refreshPanelSettings(false)
+	t.applyPanelSettings()
 }

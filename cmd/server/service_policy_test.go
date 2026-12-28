@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/jumpserver/jumpvnc/internal/config"
+	"github.com/jumpserver/jumpvnc/internal/sshgateway"
 )
 
 func TestServiceAllowsScopedFilesWithoutEnablingOtherServices(t *testing.T) {
@@ -44,5 +45,27 @@ func TestServiceRejectsImplicitServiceHome(t *testing.T) {
 	cfg.SFTP.Mode = "disabled"
 	if err := validateServiceBackend(cfg); err != nil {
 		t.Fatalf("disabled file access should retain existing service behavior: %v", err)
+	}
+}
+
+func TestConsoleDecision(t *testing.T) {
+	for _, tt := range []struct {
+		mode          string
+		active, known bool
+		want          sshgateway.Decision
+	}{
+		{"", false, false, sshgateway.Control},
+		{"never", true, true, sshgateway.Control},
+		{"always", true, true, ""},
+		{"always", false, true, sshgateway.Unavailable},
+		{"interactive", true, true, ""},
+		{"interactive", false, true, sshgateway.Control},
+		{"interactive", false, false, sshgateway.Unavailable},
+		{"always", false, false, sshgateway.Unavailable},
+		{"unknown", true, true, sshgateway.Unavailable},
+	} {
+		if got := consoleDecision(tt.mode, tt.active, tt.known); got != tt.want {
+			t.Errorf("%+v: got %q", tt, got)
+		}
 	}
 }

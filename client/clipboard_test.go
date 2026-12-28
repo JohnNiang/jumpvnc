@@ -46,6 +46,10 @@ func TestPasteSessionAccess(t *testing.T) {
 			t.Errorf("managed=%v, %s: %v", tc.managed, tc.location, err)
 		}
 	}
+	s.fileService.State = "denied"
+	if _, err := v.pasteSession(t.Context(), s.id); err != errFileServiceDenied {
+		t.Errorf("paste after rejection: %v", err)
+	}
 }
 
 func TestPasteSelectionIsPrivateAndSingleUse(t *testing.T) {
